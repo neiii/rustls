@@ -1466,7 +1466,8 @@ impl State<ClientConnectionData> for ExpectFinished {
         // sends behind its `Finished` (faim-http#564). A rejected ECH fails below instead.
         if st.config.hold_finished && cx.data.ech_status != EchStatus::Rejected {
             cx.common.check_aligned_handshake()?;
-            st.key_schedule
+            let server_traffic_secret = st
+                .key_schedule
                 .set_server_traffic_decrypter(&hash_after_handshake, cx.common);
             cx.common.may_receive_application_data = true;
             let early_data_left = match cx.common.early_traffic {
@@ -1479,6 +1480,8 @@ impl State<ClientConnectionData> for ExpectFinished {
                 hash_after_handshake,
                 fin,
                 tickets: Vec::new(),
+                server_traffic_secret,
+                key_updates: HeldKeyUpdates::default(),
             }));
         }
 
@@ -1506,6 +1509,47 @@ struct HoldingFinished {
     /// accepts early data. Their resumption secret needs that `Finished`, so they wait for
     /// it.
     tickets: Vec<Message<'static>>,
+    /// The server's application traffic secret its records are read under, stepped on
+    /// by each `KeyUpdate` it sends meanwhile (RFC 8446 §4.6.3 lets it follow the server's
+    /// own `Finished`).
+    server_traffic_secret: crypto::tls13::OkmBlock,
+    /// The `KeyUpdate`s the server sent meanwhile.
+    key_updates: HeldKeyUpdates,
+}
+
+impl HoldingFinished {
+    /// Takes a `KeyUpdate` the server sent behind its `Finished`, as
+    /// `ExpectTraffic::handle_key_update` does: its records are read under its next
+    /// secret at once. The client's own `KeyUpdate`, where the server asked for one, waits
+    /// for its `Finished`, since its records go under handshake or early keys until then.
+    fn handle_key_update(
+        &mut self,
+        common: &mut CommonState,
+        key_update_request: &KeyUpdateRequest,
+    ) -> Result<(), Error> {
+        if let Protocol::Quic = common.protocol {
+            return Err(common.send_fatal_alert(
+                AlertDescription::UnexpectedMessage,
+                PeerMisbehaved::KeyUpdateReceivedInQuicConnection,
+            ));
+        }
+
+        // Mustn't be interleaved with other handshake messages.
+        common.check_aligned_handshake()?;
+
+        if common.should_update_key(key_update_request)? {
+            self.key_updates.requested = true;
+        }
+
+        self.finished
+            .key_schedule
+            .update_server_traffic_decrypter(&mut self.server_traffic_secret, common);
+        self.key_updates.received = self
+            .key_updates
+            .received
+            .saturating_add(1);
+        Ok(())
+    }
 }
 
 impl State<ClientConnectionData> for HoldingFinished {
@@ -1541,10 +1585,17 @@ impl State<ClientConnectionData> for HoldingFinished {
                     .take_received_plaintext(payload);
                 Ok(self)
             }
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::KeyUpdate(key_update)),
+                ..
+            } => {
+                self.handle_key_update(cx.common, &key_update)?;
+                Ok(self)
+            }
             payload => Err(inappropriate_handshake_message(
                 &payload,
                 &[ContentType::ApplicationData, ContentType::Handshake],
-                &[HandshakeType::NewSessionTicket],
+                &[HandshakeType::NewSessionTicket, HandshakeType::KeyUpdate],
             )),
         }
     }
@@ -1559,8 +1610,15 @@ impl State<ClientConnectionData> for HoldingFinished {
             hash_after_handshake,
             fin,
             tickets,
+            server_traffic_secret: _,
+            key_updates,
         } = *self;
-        let mut state = finished.finish(cx, hash_after_handshake, fin, ServerTraffic::Read)?;
+        let mut state = finished.finish(
+            cx,
+            hash_after_handshake,
+            fin,
+            ServerTraffic::Read(key_updates),
+        )?;
         for ticket in tickets {
             state = state.handle(cx, ticket)?;
         }
@@ -1577,8 +1635,20 @@ impl State<ClientConnectionData> for HoldingFinished {
 enum ServerTraffic {
     /// Not yet: the decrypter moves to them with the encrypter.
     Unread,
-    /// Already, while the handshake was held, so the decrypter stays where it is.
-    Read,
+    /// Already, while the handshake was held, so the decrypter stays where it is, past
+    /// the `KeyUpdate`s the server sent meanwhile.
+    Read(HeldKeyUpdates),
+}
+
+/// FAIM: the `KeyUpdate`s a server sent while its client held its `Finished`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct HeldKeyUpdates {
+    /// How many: the traffic key schedule steps the server's secret on as often, to where
+    /// the decrypter already reads.
+    received: usize,
+    /// Whether one asked for the client's keys to move too, which they do once its
+    /// `Finished` has gone.
+    requested: bool,
 }
 
 impl ExpectFinished {
@@ -1685,12 +1755,17 @@ impl ExpectFinished {
             cx.common.check_aligned_handshake()?;
         }
         let hash_after_finished = st.transcript.current_hash();
-        let (key_schedule, resumption) = match server_traffic {
+        let (mut key_schedule, resumption) = match server_traffic {
             ServerTraffic::Unread => {
                 key_schedule_pre_finished.into_traffic(cx.common, hash_after_finished)
             }
-            ServerTraffic::Read => {
-                key_schedule_pre_finished.into_traffic_reading(cx.common, hash_after_finished)
+            ServerTraffic::Read(key_updates) => {
+                let (mut key_schedule, resumption) =
+                    key_schedule_pre_finished.into_traffic_reading(cx.common, hash_after_finished);
+                for _ in 0..key_updates.received {
+                    key_schedule.next_application_traffic_secret(Side::Server);
+                }
+                (key_schedule, resumption)
             }
         };
 
@@ -1701,6 +1776,16 @@ impl ExpectFinished {
         // `public_name`.
         if cx.data.ech_status == EchStatus::Rejected {
             return Err(ech::fatal_alert_required(st.ech_retry_configs, cx.common));
+        }
+
+        // FAIM: the server asked for the client's keys to move while it held its
+        // `Finished`. Its `KeyUpdate` goes behind that `Finished`, ahead of what waits to
+        // be written.
+        if let ServerTraffic::Read(HeldKeyUpdates {
+            requested: true, ..
+        }) = server_traffic
+        {
+            key_schedule.update_encrypter_and_notify(cx.common);
         }
 
         cx.common

@@ -2,8 +2,9 @@
 //! early data held open past the server's `Finished` (faim-http#199), early data read
 //! one record at a time (faim-http#498), and what the server sends behind its `Finished`
 //! read while early data is held (faim-http#564), and a handshake held at the server's
-//! `Finished` with no early data, sending nothing past its hello until it is released
-//! (faim-http#1623).
+//! `Finished` with no early data, sending nothing past its hello until it is released,
+//! across a `HelloRetryRequest` too, with a ticket or a `KeyUpdate` the server sends
+//! meanwhile taken (faim-http#1623).
 
 #![allow(clippy::disallowed_types, clippy::duplicate_mod)]
 
@@ -347,18 +348,76 @@ impl KeyLog for ServerTrafficSecret {
     }
 }
 
-/// A `NewSessionTicket` record sealed under `secret` in `client`'s suite at sequence number
-/// `seq`: what BoringSSL sends behind its `Finished` when it accepts early data, which a
-/// rustls server never does.
-fn ticket_record(client: &ClientConnection, secret: &[u8], seq: u64) -> Vec<u8> {
+/// `client`'s TLS 1.3 suite.
+fn tls13_suite(client: &ClientConnection) -> &'static rustls::Tls13CipherSuite {
     let Some(SupportedCipherSuite::Tls13(suite)) = client.negotiated_cipher_suite() else {
         panic!("TLS 1.3");
     };
+    suite
+}
+
+/// A record of `typ` carrying `message`, sealed under the server's traffic `secret` in
+/// `client`'s suite at sequence number `seq`.
+fn sealed(
+    client: &ClientConnection,
+    secret: &[u8],
+    seq: u64,
+    typ: ContentType,
+    message: &[u8],
+) -> Vec<u8> {
+    let suite = tls13_suite(client);
     let expander = suite
         .hkdf_provider
         .expander_for_okm(&OkmBlock::new(secret));
     let key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
     let iv = derive_traffic_iv(expander.as_ref());
+    let chunks = [message];
+    let plain = OutboundPlainMessage {
+        typ,
+        version: ProtocolVersion::TLSv1_2,
+        payload: OutboundChunks::new(&chunks),
+    };
+    suite
+        .aead_alg
+        .encrypter(key, iv)
+        .encrypt(plain, seq)
+        .unwrap()
+        .encode()
+}
+
+/// The traffic secret after `secret`, once a `KeyUpdate` moves it on (RFC 8446 §7.2).
+fn next_secret(client: &ClientConnection, secret: &[u8]) -> Vec<u8> {
+    let suite = tls13_suite(client);
+    let expander = suite
+        .hkdf_provider
+        .expander_for_okm(&OkmBlock::new(secret));
+    let len = u16::try_from(expander.hash_len())
+        .unwrap()
+        .to_be_bytes();
+    let label = b"tls13 traffic upd";
+    let label_len = [u8::try_from(label.len()).unwrap()];
+    expander
+        .expand_block(&[&len, &label_len, label, &[0]])
+        .as_ref()
+        .to_vec()
+}
+
+/// A `KeyUpdate` record sealed as [`sealed`] seals, asking for the client's keys to move
+/// too where `requested`.
+fn key_update_record(
+    client: &ClientConnection,
+    secret: &[u8],
+    seq: u64,
+    requested: bool,
+) -> Vec<u8> {
+    let message = [24, 0, 0, 1, u8::from(requested)];
+    sealed(client, secret, seq, ContentType::Handshake, &message)
+}
+
+/// A `NewSessionTicket` record sealed under `secret` in `client`'s suite at sequence number
+/// `seq`: what BoringSSL sends behind its `Finished` when it accepts early data, which a
+/// rustls server never does.
+fn ticket_record(client: &ClientConnection, secret: &[u8], seq: u64) -> Vec<u8> {
     let mut body = 7200_u32.to_be_bytes().to_vec(); // ticket_lifetime
     body.extend_from_slice(&[0; 4]); // ticket_age_add
     body.extend_from_slice(&[1, 0]); // ticket_nonce
@@ -372,18 +431,7 @@ fn ticket_record(client: &ClientConnection, secret: &[u8], seq: u64) -> Vec<u8> 
             .to_be_bytes()[1..],
     );
     message.extend_from_slice(&body);
-    let chunks = [message.as_slice()];
-    let plain = OutboundPlainMessage {
-        typ: ContentType::Handshake,
-        version: ProtocolVersion::TLSv1_2,
-        payload: OutboundChunks::new(&chunks),
-    };
-    suite
-        .aead_alg
-        .encrypter(key, iv)
-        .encrypt(plain, seq)
-        .unwrap()
-        .encode()
+    sealed(client, secret, seq, ContentType::Handshake, &message)
 }
 
 #[test]
@@ -642,14 +690,158 @@ fn what_is_written_while_held_without_early_data_waits_for_the_finished() {
 fn a_server_ticket_behind_a_finished_held_without_early_data_is_read_once_it_goes() {
     let (client, server) = configs();
     let config = holding_without_early_data(&client, false);
-    let (mut client, mut server) = hold(&config, &server);
+    let secret = Arc::new(ServerTrafficSecret::default());
+    let mut logging = (*server).clone();
+    logging.key_log = secret.clone();
+    let (mut client, _server) = hold(&config, &Arc::new(logging));
+
+    // A server that sends a ticket behind its `Finished` before the client's arrives, as
+    // BoringSSL does: the client holds it, unread, until its `Finished` goes.
+    let record = ticket_record(&client, &secret.0.lock().unwrap(), 0);
+    client
+        .read_tls(&mut record.as_slice())
+        .unwrap();
+    client.process_new_packets().unwrap();
+    assert!(client.finished_held());
+    assert_eq!(client.tls13_tickets_received(), 0);
+    assert_eq!(written(&mut client), b"");
 
     client.send_finished().unwrap();
+    assert_eq!(client.tls13_tickets_received(), 1);
+}
+
+#[test]
+fn a_handshake_held_after_a_hello_retry_request_sends_its_change_cipher_spec_once() {
+    let kx = provider::default_provider().kx_groups;
+    let group = |id: u16| {
+        kx.iter()
+            .find(|group| u16::from(group.name()) == id)
+            .copied()
+            .unwrap()
+    };
+    let (x25519, secp256r1) = (group(0x1d), group(0x17));
+    // The client sends a key share for X25519 alone, which the server can't use.
+    let mut config = make_client_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![x25519, secp256r1],
+        &provider::default_provider(),
+    );
+    config.hold_finished = true;
+    let server = make_server_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![secp256r1],
+        &provider::default_provider(),
+    );
+    let (mut client, mut server) = make_pair_for_arc_configs(&Arc::new(config), &Arc::new(server));
+
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
-    // A rustls server sends its tickets once the client's `Finished` arrives.
     transfer(&mut server, &mut client);
     client.process_new_packets().unwrap();
+    // The `ChangeCipherSpec` goes with the second hello, as stock rustls sends it.
+    let retry = written(&mut client);
+    assert_eq!(record_types(&retry), [CHANGE_CIPHER_SPEC, 22]);
+    server
+        .read_tls(&mut retry.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+    assert!(client.finished_held());
+    assert_eq!(written(&mut client), b"");
 
-    assert_eq!(client.tls13_tickets_received(), 2);
+    client.send_finished().unwrap();
+    // The `Finished` alone, with no second `ChangeCipherSpec`.
+    let finished = written(&mut client);
+    assert_eq!(record_types(&finished), [APPLICATION_DATA]);
+    server
+        .read_tls(&mut finished.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert_eq!(
+        server.handshake_kind(),
+        Some(HandshakeKind::FullWithHelloRetryRequest)
+    );
+}
+
+#[test]
+fn a_server_key_update_behind_a_finished_held_is_taken_and_answered_once_it_goes() {
+    let (client, server) = configs();
+    let config = holding_without_early_data(&client, false);
+    let secret = Arc::new(ServerTrafficSecret::default());
+    let mut logging = (*server).clone();
+    logging.key_log = secret.clone();
+    // The server sends its tickets only once the client's `Finished` arrives, under keys
+    // this test doesn't follow.
+    logging.send_tls13_tickets = 0;
+    let (mut client, mut server) = hold(&config, &Arc::new(logging));
+    let first = secret.0.lock().unwrap().clone();
+    let second = next_secret(&client, &first);
+    let third = next_secret(&client, &second);
+
+    // RFC 8446 §4.6.3: a server may update its keys right after its own `Finished`, and
+    // ask the client to update its own.
+    let mut wire = key_update_record(&client, &first, 0, true);
+    wire.extend(sealed(
+        &client,
+        &second,
+        0,
+        ContentType::ApplicationData,
+        b"updated",
+    ));
+    client
+        .read_tls(&mut wire.as_slice())
+        .unwrap();
+    client.process_new_packets().unwrap();
+    assert!(client.finished_held());
+    // Its answer waits for its `Finished`.
+    assert_eq!(written(&mut client), b"");
+
+    client.send_finished().unwrap();
+    client
+        .writer()
+        .write_all(b"answered")
+        .unwrap();
+    // `Finished`, then its own `KeyUpdate`, then what it wrote under its next keys,
+    // which the server reads only having taken that `KeyUpdate`.
+    let sent = written(&mut client);
+    assert_eq!(
+        record_types(&sent),
+        [
+            CHANGE_CIPHER_SPEC,
+            APPLICATION_DATA,
+            APPLICATION_DATA,
+            APPLICATION_DATA
+        ]
+    );
+    server
+        .read_tls(&mut sent.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut read = vec![0; 8];
+    server
+        .reader()
+        .read_exact(&mut read)
+        .unwrap();
+    assert_eq!(read, b"answered");
+
+    // The traffic key schedule took the update too: the next one moves on from it.
+    let mut wire = key_update_record(&client, &second, 1, false);
+    wire.extend(sealed(
+        &client,
+        &third,
+        0,
+        ContentType::ApplicationData,
+        b" twice",
+    ));
+    client
+        .read_tls(&mut wire.as_slice())
+        .unwrap();
+    client.process_new_packets().unwrap();
+    let mut read = vec![0; 13];
+    client
+        .reader()
+        .read_exact(&mut read)
+        .unwrap();
+    assert_eq!(read, b"updated twice");
 }
