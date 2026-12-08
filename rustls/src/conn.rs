@@ -578,10 +578,10 @@ impl<Data> ConnectionCommon<Data> {
 
 #[cfg(feature = "std")]
 impl<Data> ConnectionCommon<Data> {
-    /// FAIM: ends the early data this connection holds open (`ClientConfig::hold_early_data`).
-    pub(crate) fn end_early_data(&mut self) -> Result<(), Error> {
+    /// FAIM: sends the `Finished` this connection holds (`ClientConfig::hold_finished`).
+    pub(crate) fn send_finished(&mut self) -> Result<(), Error> {
         self.core
-            .end_early_data(&mut self.sendable_plaintext)
+            .send_finished(&mut self.sendable_plaintext)
     }
 
     /// Returns an object that allows reading plaintext.
@@ -1323,14 +1323,14 @@ impl<Data> ConnectionCore<Data> {
         }
     }
 
-    /// FAIM: `State::end_early_data` on the current state.
-    pub(crate) fn end_early_data(
+    /// FAIM: `State::send_finished` on the current state.
+    pub(crate) fn send_finished(
         &mut self,
         sendable_plaintext: &mut ChunkVecBuffer,
     ) -> Result<(), Error> {
         if self
             .common_state
-            .early_data_held
+            .finished_held
             .is_none()
         {
             return Err(Error::HandshakeNotComplete);
@@ -1347,7 +1347,7 @@ impl<Data> ConnectionCore<Data> {
             data: &mut self.data,
             sendable_plaintext: Some(sendable_plaintext),
         };
-        match state.end_early_data(&mut cx) {
+        match state.send_finished(&mut cx) {
             Ok(state) => {
                 self.state = Ok(state);
                 Ok(())

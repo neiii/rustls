@@ -341,14 +341,15 @@ impl KeyScheduleHandshake {
     /// FAIM: moves the decrypter to the server's application traffic secret, derived from
     /// `pre_finished_hash` (the transcript through the server's `Finished`) as
     /// [`Self::into_pre_finished_client_traffic`] derives it, without moving the key
-    /// schedule on. A client holding its early data open (`ClientConfig::hold_early_data`)
+    /// schedule on. A client holding its `Finished` (`ClientConfig::hold_finished`)
     /// then reads what the server sends behind its `Finished` before its own flight goes,
     /// and [`KeyScheduleClientBeforeFinished::into_traffic_reading`] leaves the decrypter be.
+    /// Returns the secret, which [`Self::update_server_traffic_decrypter`] steps on.
     pub(crate) fn set_server_traffic_decrypter(
         &self,
         pre_finished_hash: &hash::Output,
         common: &mut CommonState,
-    ) {
+    ) -> OkmBlock {
         debug_assert_eq!(common.side, Side::Client);
         let master = self.ks.after_empty_input();
         let secret = hkdf_expand_label_block(
@@ -357,6 +358,20 @@ impl KeyScheduleHandshake {
             pre_finished_hash.as_ref(),
         );
         self.ks.set_decrypter(&secret, common);
+        secret
+    }
+
+    /// FAIM: steps the server's application traffic `secret` on for a `KeyUpdate` it sent
+    /// while the client held its `Finished`, and moves the decrypter to the next one, as
+    /// [`KeyScheduleTraffic::update_decrypter`] does once the handshake is over.
+    pub(crate) fn update_server_traffic_decrypter(
+        &self,
+        secret: &mut OkmBlock,
+        common: &mut CommonState,
+    ) {
+        debug_assert_eq!(common.side, Side::Client);
+        *secret = self.ks.derive_next(secret);
+        self.ks.set_decrypter(secret, common);
     }
 
     pub(crate) fn into_pre_finished_client_traffic(
