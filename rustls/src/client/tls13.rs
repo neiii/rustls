@@ -1464,6 +1464,8 @@ impl State<ClientConnectionData> for ExpectFinished {
         // FAIM: faim-http sends its `Finished`, ending any early data, once its client's
         // handshake with it completes (faim-http#1623). Meanwhile it reads what the server
         // sends behind its `Finished` (faim-http#564). A rejected ECH fails below instead.
+        // Only a buffered `ClientConnection` gets here holding: the QUIC and unbuffered
+        // constructors, which have no `send_finished`, refuse `hold_finished`.
         if st.config.hold_finished && cx.data.ech_status != EchStatus::Rejected {
             cx.common.check_aligned_handshake()?;
             let server_traffic_secret = st

@@ -640,6 +640,47 @@ fn a_resumed_handshake_held_without_early_data_sends_nothing_past_its_hello_unti
     assert_eq!(held_without_early_data(true), HandshakeKind::Resumed);
 }
 
+/// A held `Finished` goes only through the buffered `ClientConnection::send_finished`,
+/// so the QUIC and unbuffered connections, which have none, refuse to hold one rather
+/// than stall at the server's `Finished`; the buffered one, given the same config, holds.
+#[test]
+fn only_a_buffered_connection_takes_a_config_that_holds_its_finished() {
+    let (client, server) = configs();
+    let config = holding_without_early_data(&client, false);
+
+    let quic = rustls::quic::ClientConnection::new(
+        config.clone(),
+        rustls::quic::Version::V1,
+        server_name("localhost"),
+        b"transport params".to_vec(),
+    );
+    assert_eq!(
+        quic.err(),
+        Some(Error::General(
+            "hold_finished is not supported for QUIC".into()
+        ))
+    );
+    let unbuffered =
+        rustls::client::UnbufferedClientConnection::new(config.clone(), server_name("localhost"));
+    assert_eq!(
+        unbuffered.err(),
+        Some(Error::General(
+            "hold_finished is not supported for unbuffered connections".into()
+        ))
+    );
+
+    let (mut client, mut server) = make_pair_for_arc_configs(&config, &server);
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+    assert!(client.finished_held());
+    client.send_finished().unwrap();
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    assert!(!server.is_handshaking());
+}
+
 #[test]
 fn a_held_handshakes_compatibility_change_cipher_spec_goes_once_before_its_early_data() {
     let (client, server) = configs();

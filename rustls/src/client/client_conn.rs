@@ -245,6 +245,10 @@ pub struct ClientConfig {
     /// `Finished` as without the hold. TLS 1.2 isn't held either: its client `Finished`
     /// goes before the server's.
     ///
+    /// Only the buffered `ClientConnection` can hold: it alone has `send_finished`, so
+    /// `quic::ClientConnection::new` and `UnbufferedClientConnection::new` refuse a
+    /// configuration with this set.
+    ///
     /// faim-http answers its client in the shape of the server's flight, and sends the
     /// server its own `Finished` only once its client's has come (faim-http#199,
     /// faim-http#1623).
@@ -1029,6 +1033,13 @@ impl UnbufferedClientConnection {
         name: ServerName<'static>,
         extensions: ClientExtensionsInput<'static>,
     ) -> Result<Self, Error> {
+        // FAIM: a held `Finished` is released only by the buffered
+        // `ClientConnection::send_finished`, which an unbuffered connection lacks.
+        if config.hold_finished {
+            return Err(Error::General(
+                "hold_finished is not supported for unbuffered connections".into(),
+            ));
+        }
         Ok(Self {
             inner: UnbufferedConnectionCommon::from(ConnectionCore::for_client(
                 config,

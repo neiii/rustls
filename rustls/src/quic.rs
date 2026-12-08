@@ -195,6 +195,14 @@ mod connection {
                 ));
             }
 
+            // FAIM: a held `Finished` is released only by the buffered
+            // `ClientConnection::send_finished`, which a QUIC connection lacks.
+            if config.hold_finished {
+                return Err(Error::General(
+                    "hold_finished is not supported for QUIC".into(),
+                ));
+            }
+
             let exts = ClientExtensionsInput {
                 transport_parameters: Some(match quic_version {
                     Version::V1Draft => TransportParameters::QuicDraft(Payload::new(params)),
