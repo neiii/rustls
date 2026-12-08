@@ -226,15 +226,29 @@ pub struct ClientConfig {
     /// The default is false.
     pub enable_early_data: bool,
 
-    /// FAIM: whether a connection whose early data the server accepted holds its handshake
-    /// open at the server's `Finished`, sending what is written as early data until
-    /// [`ClientConnection::end_early_data`], rather than ending it there. Plaintext written
-    /// before the hold keeps its place: anything written behind it waits with it for the
-    /// end of the handshake, as does what doesn't fit the session's early data limit.
+    /// FAIM: whether a TLS 1.3 connection holds its handshake open at the server's
+    /// `Finished`, rather than ending it there, until [`ClientConnection::send_finished`].
     ///
-    /// faim-http sends a client's early data on only once that client's handshake with
-    /// it has completed (faim-http#199), which is after the server's `Finished` has come.
-    pub hold_early_data: bool,
+    /// The server's flight is read and checked as without the hold, and what the server
+    /// sends behind its `Finished` is read. The client's own last flight waits: its
+    /// compatibility `ChangeCipherSpec` where none went before early data or a second
+    /// hello, its `EndOfEarlyData`, certificate and `Finished`. So a connection dropped
+    /// while held leaves the server a handshake that never finished, as a client that
+    /// abandons its handshake does (faim-http#1623).
+    ///
+    /// Where the server accepted early data, what is written meanwhile goes out as early
+    /// data; otherwise it waits for the end of the handshake. Plaintext written before the
+    /// hold keeps its place: anything written behind it waits with it for the end of the
+    /// handshake, as does what doesn't fit the session's early data limit.
+    ///
+    /// A handshake whose ECH the server rejected isn't held: it fails at the server's
+    /// `Finished` as without the hold. TLS 1.2 isn't held either: its client `Finished`
+    /// goes before the server's.
+    ///
+    /// faim-http answers its client in the shape of the server's flight, and sends the
+    /// server its own `Finished` only once its client's has come (faim-http#199,
+    /// faim-http#1623).
+    pub hold_finished: bool,
 
     /// FAIM: whether a template's connection resumes whatever `resumption`'s store hands it,
     /// without checking the session was made under this configuration's verifier and client
@@ -830,24 +844,27 @@ mod connection {
             self.inner.dangerous_extract_secrets()
         }
 
-        /// FAIM: whether this connection is holding its early data open
-        /// (`ClientConfig::hold_early_data`), so [`Self::end_early_data`] has to end it.
-        pub fn early_data_held(&self) -> bool {
+        /// FAIM: whether this connection is holding its handshake open at the server's
+        /// `Finished` (`ClientConfig::hold_finished`), so [`Self::send_finished`] has to
+        /// end it.
+        pub fn finished_held(&self) -> bool {
             self.inner
                 .core
                 .common_state
-                .early_data_held
+                .finished_held
                 .is_some()
         }
 
-        /// FAIM: ends the early data this connection is holding open and completes its
-        /// handshake. Whatever didn't fit in the early data goes out with it.
+        /// FAIM: completes the handshake this connection is holding open: ends its early
+        /// data, if any, and sends its last flight, its `Finished` and the compatibility
+        /// `ChangeCipherSpec` it held among them. Whatever was written meanwhile and didn't
+        /// go as early data goes out after it.
         ///
         /// # Errors
         ///
-        /// When it isn't holding early data open.
-        pub fn end_early_data(&mut self) -> Result<(), Error> {
-            self.inner.end_early_data()
+        /// When it isn't holding its handshake open.
+        pub fn send_finished(&mut self) -> Result<(), Error> {
+            self.inner.send_finished()
         }
 
         /// FAIM: the handshake messages the server answered `ClientConfig::hello_template`
@@ -1163,6 +1180,9 @@ pub struct ClientConnectionData {
     /// FAIM: the inner hello the client last sealed into real ECH, as its transcript has
     /// it (faim-http#601).
     pub(super) ech_inner_hello: Option<Vec<u8>>,
+    /// FAIM: whether a held handshake owes the server its compatibility `ChangeCipherSpec`,
+    /// which goes with its `Finished` (`ClientConfig::hold_finished`).
+    pub(super) fake_ccs_held: bool,
 }
 
 impl ClientConnectionData {
@@ -1174,6 +1194,7 @@ impl ClientConnectionData {
             template_offered: Vec::new(),
             template_flight: hs::template::KeptFlight::default(),
             ech_inner_hello: None,
+            fake_ccs_held: false,
         }
     }
 }

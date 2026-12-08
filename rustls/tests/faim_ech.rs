@@ -570,6 +570,24 @@ mod template {
 
     #[test]
     fn a_template_hello_under_a_config_the_server_rejects_ends_with_its_retry_configs() {
+        rejected_with_retry_configs(Hold::Not);
+    }
+
+    /// A held handshake isn't held where the server rejected its ECH: it fails at the
+    /// server's `Finished` all the same (faim-http#1623).
+    #[test]
+    fn a_held_template_hello_the_server_rejects_ends_with_its_retry_configs_unheld() {
+        rejected_with_retry_configs(Hold::Finished);
+    }
+
+    /// Whether the client holds its `Finished` (`ClientConfig::hold_finished`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Hold {
+        Not,
+        Finished,
+    }
+
+    fn rejected_with_retry_configs(hold: Hold) {
         let (config, key) = ech_key(7);
         let (_, other) = ech_key(7);
         let (retry, _) = ech_key(8);
@@ -579,7 +597,9 @@ mod template {
         list.extend_from_slice(&retry);
         let stock = ech_config_with(&config, None, |_| {});
         let template = template_of(&mut connect(&stock), &key);
-        let mut client = connect(&sending(&config, template));
+        let mut sent = (*sending(&config, template)).clone();
+        sent.hold_finished = hold == Hold::Finished;
+        let mut client = connect(&Arc::new(sent));
         let mut server = server_with(|server| {
             server.ech_keys = vec![other];
             server.ech_retry_configs = Some(list.into());
@@ -597,6 +617,7 @@ mod template {
             "{refused:?}"
         );
         assert_eq!(client.ech_status(), EchStatus::Rejected);
+        assert!(!client.finished_held());
     }
 
     #[test]

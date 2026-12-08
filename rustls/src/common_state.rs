@@ -39,8 +39,9 @@ pub struct CommonState {
     pub(crate) aligned_handshake: bool,
     pub(crate) may_send_application_data: bool,
     /// FAIM: how much more early data this client may write, while it holds its handshake
-    /// open past the server's `Finished` (`ClientConfig::hold_early_data`).
-    pub(crate) early_data_held: Option<usize>,
+    /// open past the server's `Finished` (`ClientConfig::hold_finished`): `Some(0)` for a
+    /// handshake held with no early data, or whose early data window is used up.
+    pub(crate) finished_held: Option<usize>,
     pub(crate) may_receive_application_data: bool,
     pub(crate) early_traffic: bool,
     sent_fatal_alert: bool,
@@ -78,7 +79,7 @@ impl CommonState {
             alpn_protocol: None,
             aligned_handshake: true,
             may_send_application_data: false,
-            early_data_held: None,
+            finished_held: None,
             may_receive_application_data: false,
             early_traffic: false,
             sent_fatal_alert: false,
@@ -116,9 +117,9 @@ impl CommonState {
     ///
     /// [`Connection::process_new_packets()`]: crate::Connection::process_new_packets
     pub fn is_handshaking(&self) -> bool {
-        // FAIM: a client holding its early data open has read all it needs, and goes on
-        // writing early data until `ClientConnection::end_early_data`.
-        if self.early_data_held.is_some() {
+        // FAIM: a client holding its `Finished` has read all it needs, and goes on writing
+        // early data, if it has any, until `ClientConnection::send_finished`.
+        if self.finished_held.is_some() {
             return false;
         }
         !(self.may_send_application_data && self.may_receive_application_data)
@@ -824,7 +825,7 @@ impl CommonState {
         // Once the window is used up, or behind what was written before the hold, it waits
         // in order for the end of the handshake.
         if self
-            .early_data_held
+            .finished_held
             .is_some_and(|left| left > 0)
             && sendable_plaintext.is_empty()
         {
@@ -836,11 +837,11 @@ impl CommonState {
     /// FAIM: sends what of `plaintext` the held early data window still takes, as early
     /// data. Returns how many bytes it took.
     fn send_held_early_data(&mut self, plaintext: &[u8]) -> usize {
-        let Some(left) = self.early_data_held else {
+        let Some(left) = self.finished_held else {
             return 0;
         };
         let taken = self.send_early_plaintext(&plaintext[..left.min(plaintext.len())]);
-        self.early_data_held = Some(left - taken);
+        self.finished_held = Some(left - taken);
         taken
     }
 
@@ -981,9 +982,9 @@ pub(crate) trait State<Data>: Send + Sync {
         Err(Error::HandshakeNotComplete)
     }
 
-    /// FAIM: ends held early data and completes the handshake
-    /// (`ClientConnection::end_early_data`).
-    fn end_early_data(
+    /// FAIM: sends a held handshake's `Finished`, ending any early data it held open
+    /// (`ClientConnection::send_finished`).
+    fn send_finished(
         self: Box<Self>,
         _cx: &mut Context<'_, Data>,
     ) -> Result<Box<dyn State<Data>>, Error> {

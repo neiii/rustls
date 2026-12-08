@@ -341,7 +341,7 @@ impl KeyScheduleHandshake {
     /// FAIM: moves the decrypter to the server's application traffic secret, derived from
     /// `pre_finished_hash` (the transcript through the server's `Finished`) as
     /// [`Self::into_pre_finished_client_traffic`] derives it, without moving the key
-    /// schedule on. A client holding its early data open (`ClientConfig::hold_early_data`)
+    /// schedule on. A client holding its `Finished` (`ClientConfig::hold_finished`)
     /// then reads what the server sends behind its `Finished` before its own flight goes,
     /// and [`KeyScheduleClientBeforeFinished::into_traffic_reading`] leaves the decrypter be.
     pub(crate) fn set_server_traffic_decrypter(

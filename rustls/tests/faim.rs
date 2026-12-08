@@ -1,7 +1,9 @@
 //! FAIM: resumption through a hello template, tickets issued after the handshake, and
 //! early data held open past the server's `Finished` (faim-http#199), early data read
 //! one record at a time (faim-http#498), and what the server sends behind its `Finished`
-//! read while early data is held (faim-http#564).
+//! read while early data is held (faim-http#564), and a handshake held at the server's
+//! `Finished` with no early data, sending nothing past its hello until it is released
+//! (faim-http#1623).
 
 #![allow(clippy::disallowed_types, clippy::duplicate_mod)]
 
@@ -130,7 +132,7 @@ fn a_config_that_vouches_for_its_store_resumes_what_the_store_hands_it() {
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
 }
 
-/// Runs `client` and `server` to the point the client holds its early data open.
+/// Runs `client` and `server` to the point the client holds its `Finished`.
 fn hold(
     config: &Arc<ClientConfig>,
     server: &Arc<ServerConfig>,
@@ -146,7 +148,7 @@ fn hold(
 fn holding_config(client: &Arc<ClientConfig>, server: &Arc<ServerConfig>) -> Arc<ClientConfig> {
     let template = returning_template(client, server);
     let mut config = with_template(client, template);
-    config.hold_early_data = true;
+    config.hold_finished = true;
     Arc::new(config)
 }
 
@@ -156,15 +158,15 @@ fn a_held_handshake_sends_what_is_written_as_early_data_until_it_is_ended() {
     let config = holding_config(&client, &server);
     let (mut client, mut server) = hold(&config, &server);
 
-    assert!(client.early_data_held());
+    assert!(client.finished_held());
     assert!(!client.is_handshaking());
     assert!(client.is_early_data_accepted());
     client
         .writer()
         .write_all(b"hello")
         .unwrap();
-    client.end_early_data().unwrap();
-    assert!(!client.early_data_held());
+    client.send_finished().unwrap();
+    assert!(!client.finished_held());
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
 
@@ -193,7 +195,7 @@ fn what_doesnt_fit_a_held_handshakes_early_data_goes_out_after_it_ends() {
             .write(&plaintext[written..])
             .unwrap();
     }
-    client.end_early_data().unwrap();
+    client.send_finished().unwrap();
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
 
@@ -235,14 +237,14 @@ fn hold_behind_half_rtt_data() -> (ClientConnection, ServerConnection) {
 fn what_a_server_writes_behind_its_finished_is_read_while_early_data_is_held() {
     let (mut client, _server) = hold_behind_half_rtt_data();
 
-    assert!(client.early_data_held());
+    assert!(client.finished_held());
     let mut read = vec![0; 8];
     client
         .reader()
         .read_exact(&mut read)
         .unwrap();
     assert_eq!(read, b"half rtt");
-    assert!(client.early_data_held());
+    assert!(client.finished_held());
 }
 
 #[test]
@@ -258,7 +260,7 @@ fn after_reading_half_rtt_data_while_held_traffic_flows_both_ways() {
         .writer()
         .write_all(b"early")
         .unwrap();
-    client.end_early_data().unwrap();
+    client.send_finished().unwrap();
     client
         .writer()
         .write_all(b"late")
@@ -308,13 +310,13 @@ fn what_was_written_before_the_hold_stays_ahead_of_what_is_written_during_it() {
     server.process_new_packets().unwrap();
     transfer(&mut server, &mut client);
     client.process_new_packets().unwrap();
-    assert!(client.early_data_held());
+    assert!(client.finished_held());
 
     client
         .writer()
         .write_all(b"second")
         .unwrap();
-    client.end_early_data().unwrap();
+    client.send_finished().unwrap();
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
 
@@ -408,9 +410,9 @@ fn a_ticket_sent_before_a_held_clients_finished_is_taken_once_early_data_ends() 
         .unwrap();
     client.process_new_packets().unwrap();
 
-    assert!(client.early_data_held());
+    assert!(client.finished_held());
     assert_eq!(client.tls13_tickets_received(), 0);
-    client.end_early_data().unwrap();
+    client.send_finished().unwrap();
 
     assert_eq!(client.tls13_tickets_received(), 1);
     let mut read = vec![0; 8];
@@ -462,11 +464,11 @@ fn issuing_a_ticket_before_the_handshake_completes_is_refused() {
 }
 
 #[test]
-fn ending_early_data_a_connection_isnt_holding_is_refused() {
+fn sending_finished_on_a_connection_not_holding_it_is_refused() {
     let (client_config, server_config) = configs();
     let (mut client, _) = make_pair_for_arc_configs(&client_config, &server_config);
 
-    assert_eq!(client.end_early_data(), Err(Error::HandshakeNotComplete));
+    assert_eq!(client.send_finished(), Err(Error::HandshakeNotComplete));
 
     // A refused call leaves the connection as it was.
     let mut server = ServerConnection::new(server_config).unwrap();
@@ -502,4 +504,152 @@ fn early_data_is_read_one_record_at_a_time() {
     assert_eq!(early.fill_buf().unwrap(), b"defgh");
     early.consume(5);
     assert_eq!(early.fill_buf().unwrap(), b"");
+}
+
+/// The content type of each TLS record in `wire`, in order.
+fn record_types(mut wire: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    while let [kind, _, _, high, low, rest @ ..] = wire {
+        types.push(*kind);
+        wire = &rest[usize::from(u16::from_be_bytes([*high, *low]))..];
+    }
+    types
+}
+
+/// Every TLS record `client` has to send, as bytes.
+fn written(client: &mut ClientConnection) -> Vec<u8> {
+    let mut wire = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut wire).unwrap();
+    }
+    wire
+}
+
+const CHANGE_CIPHER_SPEC: u8 = 20;
+const APPLICATION_DATA: u8 = 23;
+
+/// `client`'s config, holding its `Finished`, with or without its session store.
+fn holding_without_early_data(client: &Arc<ClientConfig>, resuming: bool) -> Arc<ClientConfig> {
+    let mut config = (**client).clone();
+    config.enable_early_data = false;
+    config.hold_finished = true;
+    if !resuming {
+        config.resumption = Resumption::store(Arc::new(ClientSessionMemoryCache::new(8)));
+    }
+    Arc::new(config)
+}
+
+/// Runs a handshake held with no early data, resuming or not, to the server's `Finished`,
+/// checks the client has sent nothing past its hello, then releases it and checks its
+/// `ChangeCipherSpec` and `Finished` go out together and the handshake completes.
+fn held_without_early_data(resuming: bool) -> HandshakeKind {
+    let (client, server) = configs();
+    let (mut first, mut answering) = make_pair_for_arc_configs(&client, &server);
+    do_handshake(&mut first, &mut answering);
+    let config = holding_without_early_data(&client, resuming);
+    let (mut client, mut server) = make_pair_for_arc_configs(&config, &server);
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+
+    assert!(client.finished_held());
+    assert!(!client.is_handshaking());
+    assert!(!client.is_early_data_accepted());
+    // Neither its `ChangeCipherSpec` nor its `Finished`: a client dropped now leaves the
+    // server a handshake that never finished.
+    assert_eq!(written(&mut client), b"");
+    assert!(server.is_handshaking());
+
+    client.send_finished().unwrap();
+    assert!(!client.finished_held());
+    let wire = written(&mut client);
+    let types = record_types(&wire);
+    assert_eq!(types.first(), Some(&CHANGE_CIPHER_SPEC), "{types:?}");
+    assert!(
+        types[1..]
+            .iter()
+            .all(|kind| *kind == APPLICATION_DATA),
+        "{types:?}"
+    );
+    server
+        .read_tls(&mut wire.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(!server.is_handshaking());
+    assert_eq!(server.handshake_kind(), client.handshake_kind());
+    client.handshake_kind().unwrap()
+}
+
+#[test]
+fn a_full_handshake_held_sends_nothing_past_its_hello_until_its_finished_goes() {
+    assert_eq!(held_without_early_data(false), HandshakeKind::Full);
+}
+
+#[test]
+fn a_resumed_handshake_held_without_early_data_sends_nothing_past_its_hello_until_its_finished_goes()
+ {
+    assert_eq!(held_without_early_data(true), HandshakeKind::Resumed);
+}
+
+#[test]
+fn a_held_handshakes_compatibility_change_cipher_spec_goes_once_before_its_early_data() {
+    let (client, server) = configs();
+    let config = holding_config(&client, &server);
+    let (mut client, mut server) = make_pair_for_arc_configs(&config, &server);
+    let hello = written(&mut client);
+    // The hello, then the `ChangeCipherSpec` that goes ahead of early data.
+    assert_eq!(record_types(&hello), [22, CHANGE_CIPHER_SPEC]);
+    server
+        .read_tls(&mut hello.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+    assert!(client.finished_held());
+    assert!(client.is_early_data_accepted());
+
+    client.send_finished().unwrap();
+    // `EndOfEarlyData` and `Finished`, with no second `ChangeCipherSpec`.
+    let types = record_types(&written(&mut client));
+    assert!(!types.contains(&CHANGE_CIPHER_SPEC), "{types:?}");
+}
+
+#[test]
+fn what_is_written_while_held_without_early_data_waits_for_the_finished() {
+    let (client, server) = configs();
+    let config = holding_without_early_data(&client, false);
+    let (mut client, mut server) = hold(&config, &server);
+
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
+    assert_eq!(written(&mut client), b"");
+    client.send_finished().unwrap();
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+
+    let mut read = vec![0; 5];
+    server
+        .reader()
+        .read_exact(&mut read)
+        .unwrap();
+    assert_eq!(read, b"hello");
+}
+
+#[test]
+fn a_server_ticket_behind_a_finished_held_without_early_data_is_read_once_it_goes() {
+    let (client, server) = configs();
+    let config = holding_without_early_data(&client, false);
+    let (mut client, mut server) = hold(&config, &server);
+
+    client.send_finished().unwrap();
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    // A rustls server sends its tickets once the client's `Finished` arrives.
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+
+    assert_eq!(client.tls13_tickets_received(), 2);
 }

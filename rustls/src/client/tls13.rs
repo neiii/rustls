@@ -230,7 +230,14 @@ pub(super) fn handle_server_hello(
         cx.common,
     );
 
-    emit_fake_ccs(&mut sent_tls13_fake_ccs, cx.common);
+    // FAIM: a held handshake sends its compatibility `ChangeCipherSpec` with its
+    // `Finished`, as browsers do, so a connection dropped while held sends neither
+    // (faim-http#1623).
+    if config.hold_finished && !sent_tls13_fake_ccs {
+        cx.data.fake_ccs_held = true;
+    } else {
+        emit_fake_ccs(&mut sent_tls13_fake_ccs, cx.common);
+    }
 
     Ok(Box::new(ExpectEncryptedExtensions {
         config,
@@ -461,6 +468,16 @@ pub(super) fn emit_fake_ccs(sent_tls13_fake_ccs: &mut bool, common: &mut CommonS
     }
 
     if core::mem::replace(sent_tls13_fake_ccs, true) {
+        return;
+    }
+
+    send_fake_ccs(common);
+}
+
+/// FAIM: sends a compatibility `ChangeCipherSpec`, which [`emit_fake_ccs`] sends once and a
+/// held handshake sends with its `Finished`. QUIC sends none.
+fn send_fake_ccs(common: &mut CommonState) {
+    if common.is_quic() {
         return;
     }
 
@@ -1444,15 +1461,20 @@ impl State<ClientConnectionData> for ExpectFinished {
 
         let hash_after_handshake = st.transcript.current_hash();
 
-        // FAIM: faim-http ends early data once its client's handshake with it completes.
-        // Meanwhile it reads what the server sends behind its `Finished` (faim-http#564).
-        if cx.common.early_traffic && st.config.hold_early_data {
+        // FAIM: faim-http sends its `Finished`, ending any early data, once its client's
+        // handshake with it completes (faim-http#1623). Meanwhile it reads what the server
+        // sends behind its `Finished` (faim-http#564). A rejected ECH fails below instead.
+        if st.config.hold_finished && cx.data.ech_status != EchStatus::Rejected {
             cx.common.check_aligned_handshake()?;
             st.key_schedule
                 .set_server_traffic_decrypter(&hash_after_handshake, cx.common);
             cx.common.may_receive_application_data = true;
-            cx.common.early_data_held = Some(cx.data.early_data.bytes_left());
-            return Ok(Box::new(HoldingEarlyData {
+            let early_data_left = match cx.common.early_traffic {
+                true => cx.data.early_data.bytes_left(),
+                false => 0,
+            };
+            cx.common.finished_held = Some(early_data_left);
+            return Ok(Box::new(HoldingFinished {
                 finished: st,
                 hash_after_handshake,
                 fin,
@@ -1468,14 +1490,15 @@ impl State<ClientConnectionData> for ExpectFinished {
     }
 }
 
-/// FAIM: how many tickets a client holding its early data keeps until its `Finished`;
-/// a server sends a few, and the rest are dropped.
+/// FAIM: how many tickets a client holding its `Finished` keeps until it sends it; a
+/// server sends a few, and the rest are dropped.
 const HELD_TICKETS: usize = 8;
 
 /// FAIM: a handshake held open past the server's `Finished`, until
-/// `ClientConnection::end_early_data`. What is written goes out as early data meanwhile,
-/// and what the server sends behind its `Finished` is read under its traffic keys.
-struct HoldingEarlyData {
+/// `ClientConnection::send_finished`. What is written goes out as early data meanwhile
+/// where the server accepted some, and waits otherwise; what the server sends behind its
+/// `Finished` is read under its traffic keys.
+struct HoldingFinished {
     finished: ExpectFinished,
     hash_after_handshake: hash::Output,
     fin: verify::FinishedMessageVerified,
@@ -1485,7 +1508,7 @@ struct HoldingEarlyData {
     tickets: Vec<Message<'static>>,
 }
 
-impl State<ClientConnectionData> for HoldingEarlyData {
+impl State<ClientConnectionData> for HoldingFinished {
     fn handle<'m>(
         mut self: Box<Self>,
         cx: &mut ClientContext<'_>,
@@ -1526,11 +1549,11 @@ impl State<ClientConnectionData> for HoldingEarlyData {
         }
     }
 
-    fn end_early_data(
+    fn send_finished(
         self: Box<Self>,
         cx: &mut ClientContext<'_>,
     ) -> Result<Box<dyn State<ClientConnectionData>>, Error> {
-        cx.common.early_data_held = None;
+        cx.common.finished_held = None;
         let Self {
             finished,
             hash_after_handshake,
@@ -1554,7 +1577,7 @@ impl State<ClientConnectionData> for HoldingEarlyData {
 enum ServerTraffic {
     /// Not yet: the decrypter moves to them with the encrypter.
     Unread,
-    /// Already, while early data was held, so the decrypter stays where it is.
+    /// Already, while the handshake was held, so the decrypter stays where it is.
     Read,
 }
 
@@ -1577,6 +1600,12 @@ impl ExpectFinished {
             cx.data.early_data.finished();
             st.key_schedule
                 .set_handshake_encrypter(cx.common);
+        }
+
+        // FAIM: the compatibility `ChangeCipherSpec` a held handshake kept back goes
+        // ahead of its flight, as stock rustls's goes once the `ServerHello` arrives.
+        if core::mem::take(&mut cx.data.fake_ccs_held) {
+            send_fake_ccs(cx.common);
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
