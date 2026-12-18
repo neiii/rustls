@@ -52,8 +52,9 @@ A change that touches both repositories merges here first. faim-http then pins t
 
 FAIM opens the upstream connection first and answers its client in the shape of what the server sent, so it needs the server's messages, which TLS 1.3 encrypts.
 
-- **`ClientConnection::server_flight`** (`client/client_conn.rs`): the handshake messages the server answered a template's hello with, as `faim_template::ServerFlight` reads them. `None` without a template, so a stock client keeps nothing.
-- **`client/hs/template.rs`**: `KeptFlight` holds them. `keep_server_hello` keeps the `ServerHello` as one TLS record in the version it came in.
+- **`ClientConnection::server_flight`** (`client/client_conn.rs`): the handshake messages the server answered a template's hello with, as `faim_template::ServerFlight` reads them. `None` without a template, so a stock client keeps no flight.
+- **`ClientConfig::keep_server_hello`** (`client/client_conn.rs`, default `false` in `client/builder.rs`) and **`ClientConnection::server_hello`** (faim-http#1425): the server's `ServerHello` alone, kept for a connection that sends rustls's own hello too, so faim-http fingerprints the server's answer (JA4S) on every upstream leg. A template's connection keeps it either way. Keeping it copies bytes the client has already read: the hello and every message after it go out as without it, which `tests/faim.rs` checks with and without a template. A connection that keeps only its `ServerHello` still has no `server_flight`.
+- **`client/hs/template.rs`**: `KeptFlight` holds them. `keep_server_hello` keeps the `ServerHello` as one TLS record in the version it came in, and notes whether the rest of the flight is kept after it (`whole`, under a template alone).
 - **`client/hs.rs`, `client/tls13.rs`, `client/tls12.rs`**: each state that reads one of those messages keeps its bytes as they came. A `CompressedCertificate` is kept as the `Certificate` it decompresses to, with its algorithm, built from the decompressed bytes because encoding the parsed payload again would lose the extensions it doesn't name.
 
 ## Resumption (faim-http#199)

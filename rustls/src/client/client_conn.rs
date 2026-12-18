@@ -254,6 +254,17 @@ pub struct ClientConfig {
     /// faim-http#1623).
     pub hold_finished: bool,
 
+    /// FAIM: whether the connection keeps the server's `ServerHello` for
+    /// [`ClientConnection::server_hello`] when it sends rustls's own hello. A connection
+    /// with a `hello_template` keeps it either way. Keeping it changes nothing the client
+    /// sends: the hello, and every message after it, go out as without it.
+    ///
+    /// faim-http fingerprints the server's answer (JA4S) on every upstream leg, whatever
+    /// hello it sent (faim-http#1425).
+    ///
+    /// The default is false.
+    pub keep_server_hello: bool,
+
     /// FAIM: whether a template's connection resumes whatever `resumption`'s store hands it,
     /// without checking the session was made under this configuration's verifier and client
     /// credentials. It is for a store whose owner has already checked that: faim-http builds
@@ -884,6 +895,21 @@ mod connection {
                 .data
                 .template_flight
                 .as_flight()
+        }
+
+        /// FAIM: the server's `ServerHello`, as one TLS record in the version it came in,
+        /// for faim-http to fingerprint (faim-http#1425).
+        ///
+        /// Kept when `ClientConfig::keep_server_hello` is set or the connection sent a
+        /// `ClientConfig::hello_template`; `None` otherwise, and until it has arrived.
+        pub fn server_hello(&self) -> Option<&[u8]> {
+            let server_hello = &self
+                .inner
+                .core
+                .data
+                .template_flight
+                .server_hello;
+            (!server_hello.is_empty()).then_some(server_hello.as_slice())
         }
 
         /// FAIM: the inner `ClientHello` this client last sealed into real ECH, a handshake

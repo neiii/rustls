@@ -740,14 +740,15 @@ impl State<ClientConnectionData> for ExpectServerHello {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
         trace!("We got ServerHello {server_hello:#?}");
-        // FAIM: kept for `ClientConnection::server_flight`.
-        if self
+        // FAIM: kept for `ClientConnection::server_flight` under a template, and for
+        // `ClientConnection::server_hello` under either.
+        let templated = self
             .input
             .config
             .hello_template
-            .is_some()
-        {
-            template::keep_server_hello(cx, &m);
+            .is_some();
+        if templated || self.input.config.keep_server_hello {
+            template::keep_server_hello(cx, &m, templated);
         }
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
