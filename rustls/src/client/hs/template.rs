@@ -82,13 +82,17 @@ pub(in crate::client) struct KeptFlight {
     pub(in crate::client) certificate_compression: Option<faim_template::CertificateCompression>,
     pub(in crate::client) certificate_status: Option<Vec<u8>>,
     pub(in crate::client) server_key_exchange: Option<Vec<u8>>,
+    /// Whether the messages after the `ServerHello` are kept too: only a template's
+    /// connection keeps them, so only its flight is whole. One that keeps only its
+    /// `ServerHello` (`ClientConfig::keep_server_hello`) has no flight.
+    pub(in crate::client) whole: bool,
 }
 
 impl KeptFlight {
     /// The flight as `faim_template` reads it, once it holds a `ServerHello`. A
     /// resumed handshake has no `Certificate` to keep.
     pub(in crate::client) fn as_flight(&self) -> Option<faim_template::ServerFlight<'_>> {
-        if self.server_hello.is_empty() {
+        if !self.whole || self.server_hello.is_empty() {
             return None;
         }
         Some(faim_template::ServerFlight {
@@ -113,9 +117,14 @@ pub(in crate::client) fn encoded<'a>(m: &'a Message<'_>) -> &'a [u8] {
 }
 
 /// Keeps the `ServerHello` `m` as a TLS record in the version it came in, the form
-/// `faim_template` reads. rustls has joined whatever records carried it. One too long
-/// for a single record is left out, and the flight with it: no server sends one.
-pub(in crate::client) fn keep_server_hello(cx: &mut ClientContext<'_>, m: &Message<'_>) {
+/// `faim_template` reads, and notes whether the rest of the flight is kept after it
+/// (`templated`). rustls has joined whatever records carried it. One too long for a
+/// single record is left out, and the flight with it: no server sends one.
+pub(in crate::client) fn keep_server_hello(
+    cx: &mut ClientContext<'_>,
+    m: &Message<'_>,
+    templated: bool,
+) {
     let message = encoded(m);
     let Ok(len) = u16::try_from(message.len()) else {
         return;
@@ -126,6 +135,7 @@ pub(in crate::client) fn keep_server_hello(cx: &mut ClientContext<'_>, m: &Messa
     record.extend_from_slice(&len.to_be_bytes());
     record.extend_from_slice(message);
     cx.data.template_flight.server_hello = record;
+    cx.data.template_flight.whole = templated;
 }
 
 /// A session id as long as `template`'s, of random bytes.

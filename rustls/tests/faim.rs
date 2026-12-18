@@ -4,7 +4,9 @@
 //! read while early data is held (faim-http#564), and a handshake held at the server's
 //! `Finished` with no early data, sending nothing past its hello until it is released,
 //! across a `HelloRetryRequest` too, with a ticket or a `KeyUpdate` the server sends
-//! meanwhile taken (faim-http#1623).
+//! meanwhile taken (faim-http#1623), and the server's `ServerHello` kept for a stock
+//! hello as for a template's, with nothing the client sends changed by keeping it
+//! (faim-http#1425).
 
 #![allow(clippy::disallowed_types, clippy::duplicate_mod)]
 
@@ -885,4 +887,239 @@ fn a_server_key_update_behind_a_finished_held_is_taken_and_answered_once_it_goes
         .read_exact(&mut read)
         .unwrap();
     assert_eq!(read, b"updated twice");
+}
+
+/// A stock client config, and the same keeping the server's `ServerHello`; neither
+/// resumes, so every handshake under them is a full one.
+fn keeping(mut client: ClientConfig) -> (Arc<ClientConfig>, Arc<ClientConfig>) {
+    client.resumption = Resumption::disabled();
+    let mut keeping = client.clone();
+    keeping.keep_server_hello = true;
+    (Arc::new(client), Arc::new(keeping))
+}
+
+/// The template of the hello a fresh client under `client` sends.
+fn template_of(client: &Arc<ClientConfig>) -> Arc<ClientTemplate> {
+    let mut connection =
+        ClientConnection::new(Arc::clone(client), server_name("localhost")).unwrap();
+    Arc::new(
+        ClientHello::from_records(&written(&mut connection))
+            .unwrap()
+            .template,
+    )
+}
+
+/// What a handshake between `client` and `server` sent: each flight the client wrote, as
+/// its records' types and lengths, the client's hello read as a template, and the
+/// server's `ServerHello` as a record of its own.
+struct Handshake {
+    client_flights: Vec<Vec<(u8, usize)>>,
+    hello: ClientTemplate,
+    server_hello: Vec<u8>,
+}
+
+/// Each record's type and length on `wire`.
+fn record_shapes(mut wire: &[u8]) -> Vec<(u8, usize)> {
+    let mut shapes = Vec::new();
+    while let [kind, _, _, high, low, rest @ ..] = wire {
+        let len = usize::from(u16::from_be_bytes([*high, *low]));
+        shapes.push((*kind, len));
+        wire = &rest[len..];
+    }
+    shapes
+}
+
+/// Hands `wire` to `connection` whole: `read_tls` takes at most a buffer's worth a call.
+fn deliver(
+    connection: &mut impl std::ops::DerefMut<Target = rustls::ConnectionCommon<impl rustls::SideData>>,
+    wire: &[u8],
+) {
+    let mut rest = wire;
+    while !rest.is_empty() {
+        connection.read_tls(&mut rest).unwrap();
+        connection
+            .process_new_packets()
+            .unwrap();
+    }
+}
+
+/// Drives `client` and `server` through their handshake, keeping what each wrote.
+fn handshake(client: &mut ClientConnection, server: &mut ServerConnection) -> Handshake {
+    let mut client_wire = Vec::new();
+    let mut server_wire = Vec::new();
+    while client.is_handshaking() || server.is_handshaking() {
+        let wire = written(client);
+        if !wire.is_empty() {
+            deliver(server, &wire);
+            client_wire.push(wire);
+        }
+        let mut answer = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut answer).unwrap();
+        }
+        if !answer.is_empty() {
+            deliver(client, &answer);
+            server_wire.push(answer);
+        }
+    }
+    // The `ServerHello` opens the server's first record, which may carry the messages
+    // after it too: it alone, as a record of its own in that record's version.
+    let [kind, major, minor, _, _, _, high, mid, low, ..] = server_wire[0][..] else {
+        panic!("the server wrote no handshake message");
+    };
+    let message_len = 4 + usize::from_be_bytes([0, 0, 0, 0, 0, high, mid, low]);
+    let mut server_hello = vec![kind, major, minor];
+    server_hello.extend_from_slice(&(message_len as u16).to_be_bytes());
+    server_hello.extend_from_slice(&server_wire[0][5..5 + message_len]);
+    Handshake {
+        client_flights: client_wire
+            .iter()
+            .map(|flight| record_shapes(flight))
+            .collect(),
+        hello: ClientHello::from_records(&client_wire[0])
+            .unwrap()
+            .template,
+        server_hello,
+    }
+}
+
+/// A handshake under `client` against `server`, with the client connection it left.
+fn handshake_under(
+    client: &Arc<ClientConfig>,
+    server: &Arc<ServerConfig>,
+) -> (Handshake, ClientConnection) {
+    let (mut client, mut server) = make_pair_for_arc_configs(client, server);
+    let sent = handshake(&mut client, &mut server);
+    (sent, client)
+}
+
+/// How a hello is ordered: stock rustls shuffles its extensions for each hello, and a
+/// template keeps its client's order.
+#[derive(Clone, Copy)]
+enum Order {
+    Shuffled,
+    Kept,
+}
+
+/// `hello` as two hellos of one client compare: its extensions in order where `order`
+/// keeps it, otherwise sorted.
+fn compared(hello: &ClientTemplate, order: Order) -> (faim_template::ProtocolVersion, Vec<String>) {
+    let mut extensions: Vec<String> = hello
+        .extensions()
+        .iter()
+        .map(|extension| format!("{extension:?}"))
+        .collect();
+    if let Order::Shuffled = order {
+        extensions.sort();
+    }
+    (hello.record_version(), extensions)
+}
+
+/// Keeping the `ServerHello` changes nothing the client sends: its hello has the same
+/// version, suites and extensions, every flight the same records at the same lengths,
+/// and the handshake ends the same.
+fn assert_keeping_sends_the_same(
+    plain: &Arc<ClientConfig>,
+    keeping: &Arc<ClientConfig>,
+    order: Order,
+) {
+    let server = Arc::new(make_server_config(
+        KeyType::Rsa2048,
+        &provider::default_provider(),
+    ));
+    let (without, plain) = handshake_under(plain, &server);
+    let (with, keeping) = handshake_under(keeping, &server);
+    assert_eq!(with.hello.identity(), without.hello.identity());
+    assert_eq!(with.hello.cipher_suites(), without.hello.cipher_suites());
+    assert_eq!(with.hello.session_id_len(), without.hello.session_id_len());
+    assert_eq!(
+        compared(&with.hello, order),
+        compared(&without.hello, order)
+    );
+    assert_eq!(with.client_flights, without.client_flights);
+    assert_eq!(keeping.handshake_kind(), plain.handshake_kind());
+    assert_eq!(keeping.protocol_version(), plain.protocol_version());
+    assert_eq!(
+        keeping
+            .negotiated_cipher_suite()
+            .map(|suite| suite.suite()),
+        plain
+            .negotiated_cipher_suite()
+            .map(|suite| suite.suite())
+    );
+    assert_eq!(keeping.alpn_protocol(), plain.alpn_protocol());
+}
+
+#[test]
+fn keeping_the_server_hello_leaves_a_stock_hello_and_its_handshake_unchanged() {
+    let provider = provider::default_provider();
+    for versions in [
+        &[&rustls::version::TLS13][..],
+        &[&rustls::version::TLS12][..],
+    ] {
+        let (plain, keeping) = keeping(make_client_config_with_versions(
+            KeyType::Rsa2048,
+            versions,
+            &provider,
+        ));
+        assert_keeping_sends_the_same(&plain, &keeping, Order::Shuffled);
+    }
+}
+
+#[test]
+fn keeping_the_server_hello_leaves_a_template_hello_and_its_handshake_unchanged() {
+    let provider = provider::default_provider();
+    for versions in [
+        &[&rustls::version::TLS13][..],
+        &[&rustls::version::TLS12][..],
+    ] {
+        let stock = Arc::new(make_client_config_with_versions(
+            KeyType::Rsa2048,
+            versions,
+            &provider,
+        ));
+        let template = template_of(&stock);
+        let (plain, keeping) = keeping(with_template(&stock, template));
+        assert_keeping_sends_the_same(&plain, &keeping, Order::Kept);
+    }
+}
+
+#[test]
+fn a_stock_hello_keeps_the_server_hello_as_it_came_only_when_asked() {
+    let provider = provider::default_provider();
+    let server = Arc::new(make_server_config(KeyType::Rsa2048, &provider));
+    for versions in [
+        &[&rustls::version::TLS13][..],
+        &[&rustls::version::TLS12][..],
+    ] {
+        let (plain, keeping) = keeping(make_client_config_with_versions(
+            KeyType::Rsa2048,
+            versions,
+            &provider,
+        ));
+
+        let (_, plain) = handshake_under(&plain, &server);
+        assert_eq!(plain.server_hello(), None);
+        assert!(plain.server_flight().is_none());
+
+        let (sent, keeping) = handshake_under(&keeping, &server);
+        assert_eq!(keeping.server_hello(), Some(&sent.server_hello[..]));
+        // A stock hello keeps no flight: only the `ServerHello`.
+        assert!(keeping.server_flight().is_none());
+    }
+}
+
+#[test]
+fn a_template_hello_keeps_the_server_hello_and_its_flight_with_or_without_the_flag() {
+    let provider = provider::default_provider();
+    let server = Arc::new(make_server_config(KeyType::Rsa2048, &provider));
+    let stock = Arc::new(make_client_config(KeyType::Rsa2048, &provider));
+    let (plain, keeping) = keeping(with_template(&stock, template_of(&stock)));
+    for config in [plain, keeping] {
+        let (sent, client) = handshake_under(&config, &server);
+        assert_eq!(client.server_hello(), Some(&sent.server_hello[..]));
+        let flight = client.server_flight().unwrap();
+        assert_eq!(flight.server_hello, &sent.server_hello[..]);
+        assert!(!flight.certificate.is_empty());
+    }
 }
