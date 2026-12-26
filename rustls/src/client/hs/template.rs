@@ -48,10 +48,6 @@ use crate::msgs::persist;
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleEarly;
 
-/// The `delegated_credential` extension (RFC 9345). A server that sends one signs the
-/// handshake with the credential's key, which the fork can't verify.
-const DELEGATED_CREDENTIAL: u16 = 0x0022;
-
 /// The two `application_settings` codepoints Chromium has sent for ALPS.
 const APPLICATION_SETTINGS: [u16; 2] = [0x4469, 0x44cd];
 
@@ -75,6 +71,16 @@ const ENCRYPTED_EXTENSIONS_ANSWERED: [u16; 4] = {
     let [alps, alps_old] = APPLICATION_SETTINGS;
     [alps, alps_old, TRUST_ANCHORS, SERVER_PADDING]
 };
+
+/// The `signed_certificate_timestamp` extension (RFC 6962).
+const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 0x0012;
+
+/// The extensions rustls doesn't parse that an entry of a server's TLS 1.3 `Certificate`
+/// may answer, those BoringSSL takes there (`ssl/tls13_both.cc`) but for
+/// `status_request`, which rustls parses. A `delegated_credential` (RFC 9345) isn't one,
+/// though Firefox takes it: the server signs the handshake with the credential's key,
+/// which the fork can't verify.
+const CERTIFICATE_ENTRY_ANSWERED: [u16; 2] = [SIGNED_CERTIFICATE_TIMESTAMP, TRUST_ANCHORS];
 
 /// The handshake messages a server answered a template's hello with, kept for
 /// [`ClientConnection::server_flight`].
@@ -761,29 +767,33 @@ pub(in crate::client) fn emit_client_alps(flight: &mut HandshakeFlightTls13<'_>,
 }
 
 /// Checks the certificate entry extensions a server sent, of types `unknown`, which
-/// rustls doesn't handle: each must answer one of `offered`, what a template's hello
-/// offered (none, for rustls's own hello), and none may be a delegated credential,
-/// whose key the fork can't verify with.
+/// rustls doesn't handle. `offered` is what a template's hello offered: none, for
+/// rustls's own hello, which refuses them all as stock rustls does.
+///
+/// A template's may answer one of [`CERTIFICATE_ENTRY_ANSWERED`] that it offered. Any
+/// other is a shortfall rather than a refusal, since clients differ on it: BoringSSL
+/// refuses it, NSS and Go don't read the extensions of an entry past the leaf's, and
+/// Java ignores one it knows from another message. FAIM then relays the connection, and
+/// the client judges the server's own answer.
 pub(in crate::client) fn check_certificate_extensions(
     common: &mut CommonState,
     offered: &[ExtensionType],
     mut unknown: impl Iterator<Item = u16>,
 ) -> Result<(), Error> {
-    unknown.try_for_each(|kind| {
-        if !offered.contains(&ExtensionType::from(kind)) {
-            return Err(common.send_fatal_alert(
-                AlertDescription::DecodeError,
-                InvalidMessage::UnknownCertificateExtension,
-            ));
-        }
-        if kind == DELEGATED_CREDENTIAL {
-            return Err(common.send_fatal_alert(
-                AlertDescription::HandshakeFailure,
-                Shortfall::Extension(faim_template::ExtensionType(kind)),
-            ));
-        }
-        Ok(())
-    })
+    let answered = |kind: &u16| {
+        CERTIFICATE_ENTRY_ANSWERED.contains(kind) && offered.contains(&ExtensionType::from(*kind))
+    };
+    match unknown.find(|kind| !answered(kind)) {
+        None => Ok(()),
+        Some(_) if offered.is_empty() => Err(common.send_fatal_alert(
+            AlertDescription::DecodeError,
+            InvalidMessage::UnknownCertificateExtension,
+        )),
+        Some(kind) => Err(common.send_fatal_alert(
+            AlertDescription::UnsupportedExtension,
+            Shortfall::Extension(faim_template::ExtensionType(kind)),
+        )),
+    }
 }
 
 /// `version` as the template crate names it.

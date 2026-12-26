@@ -438,6 +438,81 @@ mod scripted {
         );
     }
 
+    #[test]
+    fn a_certificate_entry_carries_the_timestamps_and_trust_anchor_the_client_asked_for() {
+        // One signed certificate timestamp of four bytes, and the empty trust_anchors of
+        // the path the client asked for.
+        let timestamps: &[u8] = &[0, 6, 0, 4, 1, 2, 3, 4];
+        let server = Arc::new(ScriptedServer::default());
+        let mut client = template_client(
+            template_offering(&[
+                (SIGNED_CERTIFICATE_TIMESTAMP, &[]),
+                (TRUST_ANCHORS, ONE_TRUST_ANCHOR),
+            ]),
+            &server,
+        );
+
+        let verdict = server.answer(
+            &mut client,
+            &[],
+            &[
+                (SIGNED_CERTIFICATE_TIMESTAMP, timestamps),
+                (TRUST_ANCHORS, &[]),
+            ],
+        );
+
+        assert_eq!(verdict, Ok(()));
+        assert!(!client.is_handshaking());
+    }
+
+    #[test]
+    fn any_other_certificate_entry_extension_is_a_shortfall_naming_it() {
+        // Offered, but for another message (server_padding, record_size_limit), signing
+        // with a key the fork can't verify (delegated_credential), or never offered.
+        const RECORD_SIZE_LIMIT: u16 = 0x001c;
+        const DELEGATED_CREDENTIAL: u16 = 0x0022;
+        let offers: [(u16, &[u8]); 3] = [
+            (SERVER_PADDING, &[0, 0]),
+            (RECORD_SIZE_LIMIT, &[0x40, 1]),
+            (DELEGATED_CREDENTIAL, &[0, 2, 4, 3]),
+        ];
+        for (kind, answer) in [
+            (SERVER_PADDING, &[][..]),
+            (RECORD_SIZE_LIMIT, &[0x40, 1]),
+            (DELEGATED_CREDENTIAL, &[0; 8]),
+            (SIGNED_CERTIFICATE_TIMESTAMP, &[0, 6, 0, 4, 1, 2, 3, 4]),
+        ] {
+            let server = Arc::new(ScriptedServer::default());
+            let mut client = template_client(template_offering(&offers), &server);
+
+            let verdict = server.answer(&mut client, &[], &[(kind, answer)]);
+
+            assert_eq!(
+                verdict,
+                Err(Error::Shortfall(Shortfall::Extension(
+                    faim_template::ExtensionType(kind)
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn rustlss_own_hello_refuses_a_certificate_entry_extension_it_doesnt_handle() {
+        let server = Arc::new(ScriptedServer::default());
+        let mut config = stock_config();
+        config.key_log = server.clone();
+        let mut client = connect(config);
+
+        let verdict = server.answer(&mut client, &[], &[(TRUST_ANCHORS, &[])]);
+
+        assert_eq!(
+            verdict,
+            Err(Error::InvalidMessage(
+                InvalidMessage::UnknownCertificateExtension
+            ))
+        );
+    }
+
     #[cfg(feature = "tls12")]
     #[test]
     fn a_tls12_server_hello_answering_a_tls13_extension_is_a_shortfall_naming_it() {
