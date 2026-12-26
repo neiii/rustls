@@ -61,13 +61,19 @@ const APPLICATION_SETTINGS: [u16; 2] = [0x4469, 0x44cd];
 /// to nothing in a handshake that succeeds.
 const TRUST_ANCHORS: u16 = 0xca34;
 
+/// BoringSSL's `server_padding` (4832), an experiment with no IANA entry, which Chromium
+/// offers: the client names a length, and a server that takes part answers a full TLS 1.3
+/// handshake with that many zero bytes. They only make its flight longer, so they oblige
+/// the client to nothing.
+const SERVER_PADDING: u16 = 0x12e0;
+
 /// The extensions rustls doesn't parse that a server's TLS 1.3 `EncryptedExtensions` may
-/// answer: ALPS, which the fork answers before its `Finished`, and `trust_anchors`. The
-/// destructuring stops compiling when `APPLICATION_SETTINGS` gains a codepoint, so this
-/// list can't leave one out.
-const ENCRYPTED_EXTENSIONS_ANSWERED: [u16; 3] = {
+/// answer: ALPS, which the fork answers before its `Finished`, `trust_anchors` and
+/// `server_padding`. The destructuring stops compiling when `APPLICATION_SETTINGS` gains
+/// a codepoint, so this list can't leave one out.
+const ENCRYPTED_EXTENSIONS_ANSWERED: [u16; 4] = {
     let [alps, alps_old] = APPLICATION_SETTINGS;
-    [alps, alps_old, TRUST_ANCHORS]
+    [alps, alps_old, TRUST_ANCHORS, SERVER_PADDING]
 };
 
 /// The handshake messages a server answered a template's hello with, kept for
@@ -718,8 +724,8 @@ pub(in crate::client) fn check_unhandled_extensions(
 
 /// Notes what a template's hello asked of the client that the server's
 /// `EncryptedExtensions` agreed to: ALPS, to answer before the client's `Finished`, and
-/// a record size limit. A `trust_anchors` answer obliges the client to nothing. An
-/// answer to any other extension rustls doesn't handle is a shortfall.
+/// a record size limit. A `trust_anchors` or `server_padding` answer obliges the client
+/// to nothing. An answer to any other extension rustls doesn't handle is a shortfall.
 pub(in crate::client) fn note_encrypted_extensions(
     cx: &mut ClientContext<'_>,
     exts: &ServerExtensions<'_>,

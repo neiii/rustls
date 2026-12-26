@@ -286,10 +286,13 @@ mod scripted {
                         .encode(),
                 );
             }
-            client
-                .read_tls(&mut records.as_slice())
-                .unwrap();
-            client.process_new_packets().map(drop)
+            // One read takes no more than the client's buffer has room for.
+            let mut records = records.as_slice();
+            while !records.is_empty() {
+                client.read_tls(&mut records).unwrap();
+                client.process_new_packets()?;
+            }
+            Ok(())
         }
     }
 
@@ -397,6 +400,24 @@ mod scripted {
     }
 
     #[test]
+    fn a_server_padding_its_encrypted_extensions_completes_the_handshake() {
+        // Chromium's own builds ask for no bytes, and its experiment can ask for more.
+        for asked in [0u16, 2048] {
+            let padding = vec![0; usize::from(asked)];
+            let server = Arc::new(ScriptedServer::default());
+            let mut client = template_client(
+                template_offering(&[(SERVER_PADDING, &asked.to_be_bytes())]),
+                &server,
+            );
+
+            let verdict = server.answer(&mut client, &[(SERVER_PADDING, &padding)], &[]);
+
+            assert_eq!(verdict, Ok(()), "{asked} bytes asked for");
+            assert!(!client.is_handshaking(), "{asked} bytes asked for");
+        }
+    }
+
+    #[test]
     fn a_server_answering_another_extension_the_fork_doesnt_handle_is_a_shortfall_naming_it() {
         let server = Arc::new(ScriptedServer::default());
         let mut client = template_client(
@@ -419,26 +440,31 @@ mod scripted {
 
     #[cfg(feature = "tls12")]
     #[test]
-    fn a_tls12_server_hello_answering_trust_anchors_is_a_shortfall_naming_it() {
-        // The draft defines trust_anchors for TLS 1.3 alone. ECDHE-RSA-AES128-GCM-SHA256,
-        // with a session id of the server's own.
-        let mut client = template_client(
-            template_offering(&[(TRUST_ANCHORS, ONE_TRUST_ANCHOR)]),
-            &Arc::new(ScriptedServer::default()),
-        );
-        let mut hello = Vec::new();
-        client.write_tls(&mut hello).unwrap();
-        let server_hello = server_hello(&[5; 32], 0xc02f, &[(TRUST_ANCHORS, ONE_TRUST_ANCHOR)]);
+    fn a_tls12_server_hello_answering_a_tls13_extension_is_a_shortfall_naming_it() {
+        // trust_anchors and server_padding are for TLS 1.3 alone.
+        for (kind, offer, answer) in [
+            (TRUST_ANCHORS, ONE_TRUST_ANCHOR, ONE_TRUST_ANCHOR),
+            (SERVER_PADDING, &[0, 4], &[0; 4]),
+        ] {
+            let mut client = template_client(
+                template_offering(&[(kind, offer)]),
+                &Arc::new(ScriptedServer::default()),
+            );
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            // ECDHE-RSA-AES128-GCM-SHA256, with a session id of the server's own.
+            let server_hello = server_hello(&[5; 32], 0xc02f, &[(kind, answer)]);
 
-        client
-            .read_tls(&mut record(ContentType::Handshake, &server_hello).as_slice())
-            .unwrap();
+            client
+                .read_tls(&mut record(ContentType::Handshake, &server_hello).as_slice())
+                .unwrap();
 
-        assert_eq!(
-            client.process_new_packets().map(drop),
-            Err(Error::Shortfall(Shortfall::Extension(
-                faim_template::ExtensionType(TRUST_ANCHORS)
-            )))
-        );
+            assert_eq!(
+                client.process_new_packets().map(drop),
+                Err(Error::Shortfall(Shortfall::Extension(
+                    faim_template::ExtensionType(kind)
+                )))
+            );
+        }
     }
 }
