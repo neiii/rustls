@@ -659,4 +659,226 @@ mod template {
         assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
         assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
     }
+
+    /// Real ECH over QUIC (faim-http#706), where the hellos are bare handshake messages
+    /// and carry transport parameters.
+    mod quic {
+        use std::sync::Mutex;
+
+        use faim_template::ProtocolVersion;
+        use rustls::KeyLog;
+        use rustls::quic::{self, Version};
+
+        use super::*;
+
+        /// The inner hellos a client said it sealed.
+        #[derive(Debug, Default)]
+        struct Sealed(Mutex<Vec<Vec<u8>>>);
+
+        impl KeyLog for Sealed {
+            fn log(&self, _: &str, _: &[u8], _: &[u8]) {}
+
+            fn ech_inner_hello(&self, inner_hello: &[u8]) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(inner_hello.to_vec());
+            }
+        }
+
+        fn client(config: &Arc<ClientConfig>, parameters: &[u8]) -> quic::ClientConnection {
+            quic::ClientConnection::new(
+                Arc::clone(config),
+                Version::V1,
+                server_name(INNER),
+                parameters.to_vec(),
+            )
+            .unwrap()
+        }
+
+        fn server(
+            kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+            configure: impl FnOnce(&mut ServerConfig),
+        ) -> quic::ServerConnection {
+            let mut config = make_server_config_with_kx_groups(
+                KeyType::Rsa2048,
+                kx_groups,
+                &provider::default_provider(),
+            );
+            configure(&mut config);
+            quic::ServerConnection::new(Arc::new(config), Version::V1, b"the server's".to_vec())
+                .unwrap()
+        }
+
+        fn hello_of(client: &mut quic::ClientConnection) -> Vec<u8> {
+            let mut hello = Vec::new();
+            assert!(client.write_hs(&mut hello).is_none());
+            hello
+        }
+
+        /// The template of the hello a QUIC client sends under `stock`, whose ECH `key`
+        /// opens, with its inner hello.
+        fn template(stock: &Arc<ClientConfig>, key: &Arc<EchServerKey>) -> ClientTemplate {
+            let hello = hello_of(&mut client(stock, b"recorded"));
+            let outer = ClientHello::from_message(&hello, ProtocolVersion(0x0303)).unwrap();
+            let opened = accepted(&record(&hello))
+                .open_ech(&[Arc::clone(key)])
+                .unwrap();
+            let inner =
+                ClientHello::from_encoded_inner(opened.encoded_inner(), ProtocolVersion(0x0303))
+                    .unwrap();
+            outer
+                .template
+                .with_inner(inner.template)
+        }
+
+        /// `template`'s client under `config`, and what it says it sealed.
+        fn sending(config: &[u8], template: ClientTemplate) -> (Arc<ClientConfig>, Arc<Sealed>) {
+            let sealed = Arc::new(Sealed::default());
+            let config = ech_config_with(config, None, |client| {
+                client.hello_template = Some(Arc::new(template));
+                client.key_log = Arc::clone(&sealed) as Arc<dyn KeyLog>;
+            });
+            (config, sealed)
+        }
+
+        /// Hands each side what the other wrote until both are done, or one fails. The
+        /// client's hellos come first in what it returns.
+        fn handshake(
+            client: &mut quic::ClientConnection,
+            server: &mut quic::ServerConnection,
+        ) -> Result<Vec<Vec<u8>>, Error> {
+            let mut flights = Vec::new();
+            while client.is_handshaking() || server.is_handshaking() {
+                let mut flight = Vec::new();
+                // Each level's messages are handed over alone: a flight may not run
+                // across a change of keys.
+                loop {
+                    let mut level = Vec::new();
+                    let change = client.write_hs(&mut level);
+                    server.read_hs(&level).unwrap();
+                    flight.extend(level);
+                    if change.is_none() {
+                        break;
+                    }
+                }
+                flights.push(flight);
+                loop {
+                    let mut level = Vec::new();
+                    let change = server.write_hs(&mut level);
+                    client.read_hs(&level)?;
+                    if change.is_none() {
+                        break;
+                    }
+                }
+            }
+            Ok(flights)
+        }
+
+        #[test]
+        fn a_quic_template_hello_seals_its_inner_hello_and_the_server_accepts_it() {
+            let (config, key) = ech_key(7);
+            let stock = ech_config_with(&config, None, |_| {});
+            let template = template(&stock, &key);
+            let inner = template.inner().unwrap().clone();
+            let (sending, sealed) = sending(&config, template);
+            let mut client = client(&sending, b"this connection's");
+            let mut server = server(provider::default_provider().kx_groups, |server| {
+                server.ech_keys = vec![Arc::clone(&key)];
+            });
+
+            let flights = handshake(&mut client, &mut server).unwrap();
+
+            // The server answered the inner hello, which only its key opens.
+            assert_eq!(server.server_name(), Some(INNER));
+            assert_eq!(
+                server.quic_transport_parameters(),
+                Some(&b"this connection's"[..])
+            );
+            assert_eq!(
+                client.quic_transport_parameters(),
+                Some(&b"the server's"[..])
+            );
+            let opened = accepted(&record(&flights[0]))
+                .open_ech(&[key])
+                .unwrap();
+            assert_eq!(
+                *sealed.0.lock().unwrap(),
+                [opened.inner_hello()],
+                "what the client says it sealed is what the server opened"
+            );
+            let sent =
+                ClientHello::from_encoded_inner(opened.encoded_inner(), ProtocolVersion(0x0303))
+                    .unwrap();
+            assert_eq!(kinds(&sent.template), kinds(&inner));
+            let outer = ClientHello::from_message(&flights[0], ProtocolVersion(0x0303)).unwrap();
+            assert_eq!(outer.fresh.server_name.as_deref(), Some(PUBLIC));
+        }
+
+        fn kinds(template: &ClientTemplate) -> Vec<u16> {
+            template
+                .extensions()
+                .iter()
+                .map(|extension| extension.kind().0)
+                .collect()
+        }
+
+        #[test]
+        fn a_quic_template_hello_keeps_its_ech_across_a_hello_retry_request() {
+            let (config, key) = ech_key(7);
+            let group = |name: u16| {
+                provider::default_provider()
+                    .kx_groups
+                    .into_iter()
+                    .find(|group| u16::from(group.name()) == name)
+                    .unwrap()
+            };
+            let (x25519, secp256r1) = (group(0x1d), group(0x17));
+            let stock = ech_config_with(&config, Some(vec![x25519, secp256r1]), |_| {});
+            let (sending, sealed) = sending(&config, template(&stock, &key));
+            let mut client = client(&sending, b"this connection's");
+            let mut server = server(vec![secp256r1], |server| {
+                server.ech_keys = vec![Arc::clone(&key)];
+            });
+
+            handshake(&mut client, &mut server).unwrap();
+
+            assert_eq!(
+                server.handshake_kind(),
+                Some(HandshakeKind::FullWithHelloRetryRequest)
+            );
+            assert_eq!(server.server_name(), Some(INNER));
+            assert_eq!(sealed.0.lock().unwrap().len(), 2, "both hellos it sealed");
+        }
+
+        #[test]
+        fn a_quic_template_hello_under_a_config_the_server_rejects_ends_with_its_retry_configs() {
+            let (config, key) = ech_key(7);
+            let (_, other) = ech_key(7);
+            let (retry, _) = ech_key(8);
+            let mut list = (retry.len() as u16)
+                .to_be_bytes()
+                .to_vec();
+            list.extend_from_slice(&retry);
+            let stock = ech_config_with(&config, None, |_| {});
+            let (sending, _) = sending(&config, template(&stock, &key));
+            let mut client = client(&sending, b"this connection's");
+            let mut server = server(provider::default_provider().kx_groups, |server| {
+                server.ech_keys = vec![other];
+                server.ech_retry_configs = Some(list.into());
+            });
+
+            let refused = handshake(&mut client, &mut server);
+
+            assert!(
+                matches!(
+                    &refused,
+                    Err(Error::PeerIncompatible(
+                        PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs))
+                    )) if configs.len() == 1
+                ),
+                "{refused:?}"
+            );
+        }
+    }
 }

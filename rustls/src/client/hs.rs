@@ -468,6 +468,9 @@ fn emit_client_hello_for_retry(
             chp_payload = ech_state.ech_hello(chp_payload, retryreq, &tls13_session)?;
             cx.data.ech_status = EchStatus::Offered;
             // FAIM: kept for `ClientConnection::ech_inner_hello`.
+            config
+                .key_log
+                .ech_inner_hello(&ech_state.sent_inner_hello);
             cx.data.ech_inner_hello = Some(ech_state.sent_inner_hello.clone());
             // Store the ECH extension in case we need to carry it forward in a subsequent hello.
             input.prev_ech_ext = chp_payload

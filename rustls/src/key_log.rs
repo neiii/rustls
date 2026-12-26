@@ -46,6 +46,14 @@ pub trait KeyLog: Debug + Send + Sync {
     fn will_log(&self, _label: &str) -> bool {
         true
     }
+
+    /// FAIM: a client sealed `inner_hello`, a `ClientHello` handshake message as its
+    /// transcript has it, into the real ECH it is about to send; again for the hello that
+    /// answers a `HelloRetryRequest`. It says what [`ClientConnection::ech_inner_hello`]
+    /// does where a QUIC stack keeps the connection to itself (faim-http#706).
+    ///
+    /// [`ClientConnection::ech_inner_hello`]: crate::client::ClientConnection::ech_inner_hello
+    fn ech_inner_hello(&self, _inner_hello: &[u8]) {}
 }
 
 /// KeyLog that does exactly nothing.

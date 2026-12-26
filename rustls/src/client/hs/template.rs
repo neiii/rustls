@@ -349,6 +349,9 @@ pub(super) fn emit_client_hello(
                 random,
             )?;
             cx.data.ech_status = EchStatus::Offered;
+            config
+                .key_log
+                .ech_inner_hello(&ech.sent_inner_hello);
             cx.data.ech_inner_hello = Some(ech.sent_inner_hello.clone());
             sent
         }
