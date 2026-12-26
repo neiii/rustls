@@ -1197,11 +1197,11 @@ impl State<ClientConnectionData> for ExpectCertificate {
             ));
         }
 
-        // FAIM: an entry's extensions rustls doesn't handle must answer a template's.
+        // FAIM: an entry's extensions must answer a template's.
         hs::template::check_certificate_extensions(
             cx.common,
             &cx.data.template_offered,
-            cert_chain.unknown_extensions(),
+            &cert_chain,
         )?;
 
         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();

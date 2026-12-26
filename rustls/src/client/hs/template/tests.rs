@@ -79,6 +79,15 @@ mod scripted {
     /// which the fork doesn't do.
     const MAX_FRAGMENT_LENGTH: u16 = faim_template::ExtensionType::MAX_FRAGMENT_LENGTH.0;
 
+    const STATUS_REQUEST: u16 = faim_template::ExtensionType::STATUS_REQUEST.0;
+    const SIGNED_CERTIFICATE_TIMESTAMP: u16 =
+        faim_template::ExtensionType::SIGNED_CERTIFICATE_TIMESTAMP.0;
+
+    /// A stapled OCSP response of one byte, and one signed certificate timestamp of four, as
+    /// a certificate entry carries them.
+    const STAPLE: &[u8] = &[1, 0, 0, 1, 0xff];
+    const TIMESTAMPS: &[u8] = &[0, 6, 0, 4, 1, 2, 3, 4];
+
     /// A `trust_anchors` list naming one trust anchor ID, 32473.1, as a client's hello
     /// and a server's `EncryptedExtensions` carry it.
     const ONE_TRUST_ANCHOR: &[u8] = &[0, 5, 4, 0x81, 0xfd, 0x59, 0x01];
@@ -136,6 +145,11 @@ mod scripted {
     /// The template of a stock rustls hello that also offers `extensions`, each a type
     /// and its data, after its own.
     fn template_offering(extensions: &[(u16, &[u8])]) -> Arc<ClientTemplate> {
+        template_without(None, extensions)
+    }
+
+    /// [`template_offering`], without the extension of type `left_out` a stock hello offers.
+    fn template_without(left_out: Option<u16>, extensions: &[(u16, &[u8])]) -> Arc<ClientTemplate> {
         let mut stock = Vec::new();
         connect(stock_config())
             .write_tls(&mut stock)
@@ -147,11 +161,20 @@ mod scripted {
         at += 1 + usize::from(hello[at]);
         at += 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
         at += 1 + usize::from(hello[at]);
-        let added = encode_extensions(extensions);
-        let added = &added[2..];
-        let len = u16::from_be_bytes([hello[at], hello[at + 1]]) + added.len() as u16;
-        hello[at..at + 2].copy_from_slice(&len.to_be_bytes());
-        hello.extend_from_slice(added);
+        let own = hello.split_off(at);
+        let mut kept = Vec::new();
+        let mut rest = &own[2..];
+        while let [high, low, len_high, len_low, ..] = *rest {
+            let len = usize::from(u16::from_be_bytes([len_high, len_low]));
+            let (whole, after) = rest.split_at(4 + len);
+            if Some(u16::from_be_bytes([high, low])) != left_out {
+                kept.extend_from_slice(whole);
+            }
+            rest = after;
+        }
+        kept.extend_from_slice(&encode_extensions(extensions)[2..]);
+        hello.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+        hello.extend(kept);
         let body = (hello.len() - 4) as u32;
         hello[1..4].copy_from_slice(&body.to_be_bytes()[1..]);
         Arc::new(
@@ -197,13 +220,13 @@ mod scripted {
     impl ScriptedServer {
         /// Answers `client`'s hello in full: a `ServerHello`, then `EncryptedExtensions`
         /// carrying `answered`, the test CA's chain whose leaf entry carries
-        /// `leaf_extensions`, `CertificateVerify` and `Finished`. The result is the
+        /// what `entries` lists first, `CertificateVerify` and `Finished`. The result is the
         /// client's verdict on the whole flight.
         fn answer(
             &self,
             client: &mut ClientConnection,
             answered: &[(u16, &[u8])],
-            leaf_extensions: &[(u16, &[u8])],
+            entries: &[&[(u16, &[u8])]],
         ) -> Result<(), Error> {
             let suite = provider::cipher_suite::TLS13_AES_128_GCM_SHA256
                 .tls13()
@@ -244,7 +267,7 @@ mod scripted {
                 ),
                 handshake(
                     HandshakeType::Certificate,
-                    &certificate(&certificate_chain(), leaf_extensions),
+                    &certificate(&certificate_chain(), entries),
                 ),
             ];
             for message in &flight {
@@ -360,14 +383,19 @@ mod scripted {
     }
 
     /// A TLS 1.3 `Certificate` body: no request context, then `chain` with
-    /// `leaf_extensions` on its first entry and none on the others.
-    fn certificate(chain: &[CertificateDer<'_>], leaf_extensions: &[(u16, &[u8])]) -> Vec<u8> {
+    /// `extensions` on its entries, in order, and none on those past them.
+    fn certificate(chain: &[CertificateDer<'_>], extensions: &[&[(u16, &[u8])]]) -> Vec<u8> {
+        assert!(extensions.len() <= chain.len(), "an entry for each");
         let mut entries = Vec::new();
         for (index, cert) in chain.iter().enumerate() {
             entries.extend_from_slice(&(cert.len() as u32).to_be_bytes()[1..]);
             entries.extend_from_slice(cert);
-            let extensions = if index == 0 { leaf_extensions } else { &[] };
-            entries.extend(encode_extensions(extensions));
+            entries.extend(encode_extensions(
+                extensions
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
+            ));
         }
         let mut body = vec![0];
         body.extend_from_slice(&(entries.len() as u32).to_be_bytes()[1..]);
@@ -388,7 +416,7 @@ mod scripted {
         let verdict = server.answer(
             &mut client,
             &[(TRUST_ANCHORS, ONE_TRUST_ANCHOR)],
-            &[(TRUST_ANCHORS, &[])],
+            &[&[(TRUST_ANCHORS, &[])]],
         );
 
         assert_eq!(verdict, Ok(()));
@@ -439,11 +467,9 @@ mod scripted {
     }
 
     #[test]
-    fn a_certificate_entry_carries_the_timestamps_and_trust_anchor_the_client_asked_for() {
-        // One signed certificate timestamp of four bytes, and the empty trust_anchors of
-        // the path the client asked for.
-        let timestamps: &[u8] = &[0, 6, 0, 4, 1, 2, 3, 4];
+    fn a_certificate_entry_carries_what_the_client_asked_for_on_the_leaf_and_past_it() {
         let server = Arc::new(ScriptedServer::default());
+        // A stock hello offers `status_request`.
         let mut client = template_client(
             template_offering(&[
                 (SIGNED_CERTIFICATE_TIMESTAMP, &[]),
@@ -456,8 +482,15 @@ mod scripted {
             &mut client,
             &[],
             &[
-                (SIGNED_CERTIFICATE_TIMESTAMP, timestamps),
-                (TRUST_ANCHORS, &[]),
+                &[
+                    (STATUS_REQUEST, STAPLE),
+                    (SIGNED_CERTIFICATE_TIMESTAMP, TIMESTAMPS),
+                    (TRUST_ANCHORS, &[]),
+                ],
+                &[
+                    (STATUS_REQUEST, STAPLE),
+                    (SIGNED_CERTIFICATE_TIMESTAMP, TIMESTAMPS),
+                ],
             ],
         );
 
@@ -468,31 +501,40 @@ mod scripted {
     #[test]
     fn any_other_certificate_entry_extension_is_a_shortfall_naming_it() {
         // Offered, but for another message (server_padding, record_size_limit), signing
-        // with a key the fork can't verify (delegated_credential), or never offered.
+        // with a key the fork can't verify (delegated_credential), or never offered:
+        // timestamps, and the staple rustls reads itself, which curl doesn't ask for.
         const RECORD_SIZE_LIMIT: u16 = 0x001c;
         const DELEGATED_CREDENTIAL: u16 = 0x0022;
-        let offers: [(u16, &[u8]); 3] = [
-            (SERVER_PADDING, &[0, 0]),
-            (RECORD_SIZE_LIMIT, &[0x40, 1]),
-            (DELEGATED_CREDENTIAL, &[0, 2, 4, 3]),
-        ];
+        let template = template_without(
+            Some(STATUS_REQUEST),
+            &[
+                (SERVER_PADDING, &[0, 0]),
+                (RECORD_SIZE_LIMIT, &[0x40, 1]),
+                (DELEGATED_CREDENTIAL, &[0, 2, 4, 3]),
+            ],
+        );
         for (kind, answer) in [
             (SERVER_PADDING, &[][..]),
             (RECORD_SIZE_LIMIT, &[0x40, 1]),
             (DELEGATED_CREDENTIAL, &[0; 8]),
-            (SIGNED_CERTIFICATE_TIMESTAMP, &[0, 6, 0, 4, 1, 2, 3, 4]),
+            (SIGNED_CERTIFICATE_TIMESTAMP, TIMESTAMPS),
+            (STATUS_REQUEST, STAPLE),
         ] {
-            let server = Arc::new(ScriptedServer::default());
-            let mut client = template_client(template_offering(&offers), &server);
+            let carrying: &[(u16, &[u8])] = &[(kind, answer)];
+            // On the leaf's entry, then on the one after it.
+            for entries in [&[carrying][..], &[&[], carrying]] {
+                let server = Arc::new(ScriptedServer::default());
+                let mut client = template_client(template.clone(), &server);
 
-            let verdict = server.answer(&mut client, &[], &[(kind, answer)]);
+                let verdict = server.answer(&mut client, &[], entries);
 
-            assert_eq!(
-                verdict,
-                Err(Error::Shortfall(Shortfall::Extension(
-                    faim_template::ExtensionType(kind)
-                )))
-            );
+                assert_eq!(
+                    verdict,
+                    Err(Error::Shortfall(Shortfall::CertificateExtension(
+                        faim_template::ExtensionType(kind)
+                    )))
+                );
+            }
         }
     }
 
@@ -503,7 +545,7 @@ mod scripted {
         config.key_log = server.clone();
         let mut client = connect(config);
 
-        let verdict = server.answer(&mut client, &[], &[(TRUST_ANCHORS, &[])]);
+        let verdict = server.answer(&mut client, &[], &[&[(TRUST_ANCHORS, &[])]]);
 
         assert_eq!(
             verdict,

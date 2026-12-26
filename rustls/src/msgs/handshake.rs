@@ -1853,6 +1853,16 @@ impl<'a> CertificatePayloadTls13<'a> {
         })
     }
 
+    /// FAIM: the types of every entry's extensions, the `status_request` rustls handles
+    /// among them.
+    pub(crate) fn extensions(&self) -> impl Iterator<Item = u16> + '_ {
+        self.entries
+            .iter()
+            .filter(|entry| entry.extensions.status.is_some())
+            .map(|_| ExtensionType::StatusRequest.into())
+            .chain(self.unknown_extensions())
+    }
+
     pub(crate) fn new(
         certs: impl Iterator<Item = &'a CertificateDer<'a>>,
         ocsp_response: Option<&'a [u8]>,

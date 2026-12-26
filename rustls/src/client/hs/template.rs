@@ -40,8 +40,8 @@ use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, NamedGroup};
 use crate::msgs::fragmenter::{MAX_FRAGMENT_LEN, PACKET_OVERHEAD};
 use crate::msgs::handshake::{
-    ClientExtensionsInput, HandshakeMessagePayload, HandshakePayload, HelloRetryRequest,
-    ServerExtensions, ServerHelloPayload, SessionId, TransportParameters,
+    CertificatePayloadTls13, ClientExtensionsInput, HandshakeMessagePayload, HandshakePayload,
+    HelloRetryRequest, ServerExtensions, ServerHelloPayload, SessionId, TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -72,15 +72,16 @@ const ENCRYPTED_EXTENSIONS_ANSWERED: [u16; 4] = {
     [alps, alps_old, TRUST_ANCHORS, SERVER_PADDING]
 };
 
-/// The `signed_certificate_timestamp` extension (RFC 6962).
-const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 0x0012;
-
-/// The extensions rustls doesn't parse that an entry of a server's TLS 1.3 `Certificate`
-/// may answer, those BoringSSL takes there (`ssl/tls13_both.cc`) but for
-/// `status_request`, which rustls parses. A `delegated_credential` (RFC 9345) isn't one,
-/// though Firefox takes it: the server signs the handshake with the credential's key,
-/// which the fork can't verify.
-const CERTIFICATE_ENTRY_ANSWERED: [u16; 2] = [SIGNED_CERTIFICATE_TIMESTAMP, TRUST_ANCHORS];
+/// The extensions an entry of a server's TLS 1.3 `Certificate` may answer, those BoringSSL
+/// takes there (`ssl/tls13_both.cc`): `status_request`, `signed_certificate_timestamp` (RFC
+/// 6962) and `trust_anchors`. A `delegated_credential` (RFC 9345) isn't one, though Firefox
+/// takes it: the server signs the handshake with the credential's key, which the fork can't
+/// verify.
+const CERTIFICATE_ENTRY_ANSWERED: [u16; 3] = [
+    faim_template::ExtensionType::STATUS_REQUEST.0,
+    faim_template::ExtensionType::SIGNED_CERTIFICATE_TIMESTAMP.0,
+    TRUST_ANCHORS,
+];
 
 /// The handshake messages a server answered a template's hello with, kept for
 /// [`ClientConnection::server_flight`].
@@ -766,9 +767,9 @@ pub(in crate::client) fn emit_client_alps(flight: &mut HandshakeFlightTls13<'_>,
     ))));
 }
 
-/// Checks the certificate entry extensions a server sent, of types `unknown`, which
-/// rustls doesn't handle. `offered` is what a template's hello offered: none, for
-/// rustls's own hello, which refuses them all as stock rustls does.
+/// Checks the extensions of the certificate entries a server sent in `certificate`.
+/// `offered` is what a template's hello offered: none, for rustls's own hello, which
+/// refuses those rustls doesn't handle and no other, as stock rustls does.
 ///
 /// A template's may answer one of [`CERTIFICATE_ENTRY_ANSWERED`] that it offered. Any
 /// other is a shortfall rather than a refusal, since clients differ on it: BoringSSL
@@ -778,20 +779,28 @@ pub(in crate::client) fn emit_client_alps(flight: &mut HandshakeFlightTls13<'_>,
 pub(in crate::client) fn check_certificate_extensions(
     common: &mut CommonState,
     offered: &[ExtensionType],
-    mut unknown: impl Iterator<Item = u16>,
+    certificate: &CertificatePayloadTls13<'_>,
 ) -> Result<(), Error> {
+    if offered.is_empty() {
+        return match certificate.unknown_extensions().next() {
+            None => Ok(()),
+            Some(_) => Err(common.send_fatal_alert(
+                AlertDescription::DecodeError,
+                InvalidMessage::UnknownCertificateExtension,
+            )),
+        };
+    }
     let answered = |kind: &u16| {
         CERTIFICATE_ENTRY_ANSWERED.contains(kind) && offered.contains(&ExtensionType::from(*kind))
     };
-    match unknown.find(|kind| !answered(kind)) {
+    match certificate
+        .extensions()
+        .find(|kind| !answered(kind))
+    {
         None => Ok(()),
-        Some(_) if offered.is_empty() => Err(common.send_fatal_alert(
-            AlertDescription::DecodeError,
-            InvalidMessage::UnknownCertificateExtension,
-        )),
         Some(kind) => Err(common.send_fatal_alert(
             AlertDescription::UnsupportedExtension,
-            Shortfall::Extension(faim_template::ExtensionType(kind)),
+            Shortfall::CertificateExtension(faim_template::ExtensionType(kind)),
         )),
     }
 }
